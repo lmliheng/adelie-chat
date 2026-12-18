@@ -293,6 +293,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("adelieChat.login", () => chat.focusForLogin()),
     vscode.commands.registerCommand("adelieChat.logout", () => chat.logoutFromCommand()),
     vscode.commands.registerCommand("adelieChat.newSession", () => chat.newSessionFromCommand()),
+    vscode.commands.registerCommand("adelieChat.refresh", () => chat.refreshFromCommand()),
     vscode.commands.registerCommand("adelieChat.generateCode", () => generateCode(chat, false)),
     vscode.commands.registerCommand("adelieChat.editSelection", () => generateCode(chat, true)),
   );

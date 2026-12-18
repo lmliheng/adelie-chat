@@ -93,6 +93,23 @@ test("thinking partials and complete message merge", () => {
   assert.equal(snap.items[0]!.text, "先想想");
 });
 
+test("items carry rev on changed content and generation on history reset", () => {
+  const t = new Transcript();
+  t.applyMessage(msg("model_msg", { type: "partial_text", role: "assistant", event_type: "start", text: "" }));
+  t.applyMessage(msg("model_msg", { type: "partial_text", role: "assistant", event_type: "delta", text: "a" }));
+  const first = t.snapshot();
+  const gen = first.generation;
+  assert.equal(first.items[0]!.rev, 1);
+  t.applyMessage(msg("model_msg", { type: "partial_text", role: "assistant", event_type: "delta", text: "b" }));
+  const second = t.snapshot();
+  assert.equal(second.items[0]!.rev, 2);
+  assert.equal(second.generation, gen);
+  t.applyHistory([msg("model_msg", { type: "text", role: "user", text: "hi" })]);
+  const third = t.snapshot();
+  assert.equal(third.generation, gen + 1);
+  assert.equal(third.items[0]!.rev, undefined);
+});
+
 test("server events: task_state, approvals, title and resync", () => {
   const t = new Transcript();
   t.applyServerEvent({ type: "task_state", state: "running" });

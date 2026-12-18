@@ -2,7 +2,7 @@
  * OmniMessage / ServerEvent → 侧栏对话视图模型（纯逻辑，不依赖 vscode）。
  *
  * 规则与 Adelie Web 的流模型一致的地方：
- * - 只渲染主会话的消息，`origin` 非空的子代理消息直接忽略；
+ * - 只渲染主会话的消息，`origin` 非空的子智能体消息直接忽略；
  * - `partial_text` / `partial_thinking` 的 start/delta 维护正在生成的一条，
  *   随后的完整 `text` / `thinking` 消息替换同一条内容（不重复追加）；
  * - `tool_call` 以紧凑的一行显示（名称 + 参数预览），`approval_request` 进入待审批列表。
@@ -19,6 +19,8 @@ export interface ChatItem {
   toolCallId?: string;
   streaming?: boolean;
   done?: boolean;
+  /** 修订号：条目内容/流式状态每变一次加一，侧栏据此只重绘变化的条目。 */
+  rev?: number;
 }
 
 export interface PendingApproval {
@@ -32,6 +34,8 @@ export interface TranscriptSnapshot {
   running: boolean;
   status: string;
   pendingApprovals: PendingApproval[];
+  /** 每次 reset/重建历史加一；侧栏看到代数变化才整屏重画。 */
+  generation: number;
   title?: string;
 }
 
@@ -55,6 +59,7 @@ function isInternalUserText(payload: Record<string, any>): boolean {
 export class Transcript {
   private items: ChatItem[] = [];
   private counter = 0;
+  private generation = 0;
   private textItemId: string | null = null;
   private thinkingItemId: string | null = null;
   private readonly toolItems = new Map<string, ChatItem>();
@@ -73,7 +78,12 @@ export class Transcript {
     return this.items.find((it) => it.id === id);
   }
 
+  private touch(item: ChatItem): void {
+    item.rev = (item.rev ?? 0) + 1;
+  }
+
   reset(): void {
+    this.generation += 1;
     this.items = [];
     this.counter = 0;
     this.textItemId = null;
@@ -121,7 +131,10 @@ export class Transcript {
       case "tool_call_output": {
         if (typeof p.tool_call_id !== "string") return;
         const item = this.toolItems.get(p.tool_call_id);
-        if (item) item.done = true;
+        if (item) {
+          item.done = true;
+          this.touch(item);
+        }
         return;
       }
       case "approval_decision": {
@@ -149,7 +162,10 @@ export class Transcript {
     const delta = typeof p.text === "string" ? p.text : "";
     if (eventType === "start") {
       const prev = this.findItem(this.textItemId);
-      if (prev && prev.streaming) prev.streaming = false;
+      if (prev && prev.streaming) {
+        prev.streaming = false;
+        this.touch(prev);
+      }
       const item: ChatItem = { id: this.nextId("assist"), kind: "assistant", text: delta, streaming: true };
       this.items.push(item);
       this.textItemId = item.id;
@@ -161,8 +177,14 @@ export class Transcript {
       this.items.push(item);
       this.textItemId = item.id;
     }
-    if (eventType === "delta") item.text += delta;
-    if (eventType === "stop") item.streaming = false;
+    if (eventType === "delta") {
+      item.text += delta;
+      this.touch(item);
+    }
+    if (eventType === "stop") {
+      item.streaming = false;
+      this.touch(item);
+    }
   }
 
   private applyCompleteText(p: Record<string, any>): void {
@@ -182,6 +204,7 @@ export class Transcript {
     if (open) {
       open.text = text;
       open.streaming = false;
+      this.touch(open);
       this.textItemId = null;
     } else {
       this.items.push({ id: this.nextId("assist"), kind: "assistant", text });
@@ -193,7 +216,10 @@ export class Transcript {
     const delta = typeof p.thinking === "string" ? p.thinking : "";
     if (eventType === "start") {
       const prev = this.findItem(this.thinkingItemId);
-      if (prev && prev.streaming) prev.streaming = false;
+      if (prev && prev.streaming) {
+        prev.streaming = false;
+        this.touch(prev);
+      }
       const item: ChatItem = { id: this.nextId("think"), kind: "thinking", text: delta, streaming: true };
       this.items.push(item);
       this.thinkingItemId = item.id;
@@ -205,8 +231,14 @@ export class Transcript {
       this.items.push(item);
       this.thinkingItemId = item.id;
     }
-    if (eventType === "delta") item.text += delta;
-    if (eventType === "stop") item.streaming = false;
+    if (eventType === "delta") {
+      item.text += delta;
+      this.touch(item);
+    }
+    if (eventType === "stop") {
+      item.streaming = false;
+      this.touch(item);
+    }
   }
 
   private applyCompleteThinking(p: Record<string, any>): void {
@@ -216,6 +248,7 @@ export class Transcript {
     if (open) {
       open.text = text;
       open.streaming = false;
+      this.touch(open);
       this.thinkingItemId = null;
     } else {
       this.items.push({ id: this.nextId("think"), kind: "thinking", text });
@@ -242,10 +275,23 @@ export class Transcript {
       // 使用带前缀的稳定 id，并保证与已存在项不冲突
       item.id = `tool-${id}`;
     }
-    if (typeof p.name === "string" && p.name) item.name = p.name;
-    if (eventType === "start") item.text = clip(args, MAX_TOOL_ARGS);
-    else if (eventType === "delta") item.text = clip(item.text + args, MAX_TOOL_ARGS);
-    if (eventType === "stop") item.streaming = false;
+    let changed = false;
+    if (typeof p.name === "string" && p.name && p.name !== item.name) {
+      item.name = p.name;
+      changed = true;
+    }
+    if (eventType === "start") {
+      item.text = clip(args, MAX_TOOL_ARGS);
+      changed = true;
+    } else if (eventType === "delta") {
+      item.text = clip(item.text + args, MAX_TOOL_ARGS);
+      changed = true;
+    }
+    if (eventType === "stop") {
+      item.streaming = false;
+      changed = true;
+    }
+    if (changed) this.touch(item);
   }
 
   private applyCompleteToolCall(p: Record<string, any>): void {
@@ -258,6 +304,7 @@ export class Transcript {
       existing.name = name;
       existing.text = args;
       existing.streaming = false;
+      this.touch(existing);
     } else {
       const item: ChatItem = {
         id: `tool-${id}`,
@@ -370,6 +417,7 @@ export class Transcript {
       running: this.running,
       status: this.status,
       pendingApprovals: [...this.pending.values()].map((p) => ({ ...p })),
+      generation: this.generation,
       ...(this.title !== undefined ? { title: this.title } : {}),
     };
   }

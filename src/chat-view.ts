@@ -1,5 +1,5 @@
 /**
- * 侧栏 Webview：显示 Adelie 的项目 / 代理 / 会话（与桌面版同一服务端数据），
+ * 侧栏 Webview：显示 Adelie 的项目 / 智能体 / 会话（与桌面版同一服务端数据），
  * 流式渲染当前会话，并转发用户操作到 AdelieClient。
  */
 import { randomBytes } from "node:crypto";
@@ -222,7 +222,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  /** 清掉所有会话相关的内存状态（项目/代理/会话选择、消息记录、流）。 */
+  /** 清掉所有会话相关的内存状态（项目/智能体/会话选择、消息记录、流）。 */
   private resetConversationState(keepSelection = false): void {
     this.closeStream();
     this.projects = [];
@@ -585,7 +585,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async newSession(): Promise<boolean> {
     if (!this.client) return false;
     if (!this.selectedProjectId || !this.selectedAgentId) {
-      this.setError("请先选择项目和代理。");
+      this.setError("请先选择项目和智能体。");
       this.schedulePost(true);
       return false;
     }
@@ -964,6 +964,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await this.ensureInit();
   }
 
+  async refreshFromCommand(): Promise<void> {
+    await this.ensureInit();
+    await this.refresh();
+  }
+
   async logoutFromCommand(): Promise<void> {
     await this.ensureInit();
     await this.clearLogin();
@@ -1044,12 +1049,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   --focus: var(--vscode-focusBorder);
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); height: 100%; }
 body {
   font-family: var(--vscode-font-family);
   font-size: var(--vscode-font-size, 13px);
   line-height: 1.5;
-  display: flex; flex-direction: column; min-height: 100vh;
+  display: flex; flex-direction: column; height: 100vh; overflow: hidden;
 }
 .hidden { display: none !important; }
 .muted { color: var(--muted); }
@@ -1070,24 +1075,24 @@ input, select, textarea {
   width: 100%;
 }
 input:focus, select:focus, textarea:focus { outline: 1px solid var(--focus); outline-offset: -1px; }
-#login-view { padding: 14px 12px; display: flex; flex-direction: column; gap: 10px; }
+#login-view { padding: 14px 12px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
 #login-view h2 { margin: 0; font-size: 16px; }
 #login-view label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
 #login-view input { color: var(--input-fg); }
-#main-view { display: flex; flex-direction: column; min-height: 100vh; }
-.topbar { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-bottom: 1px solid var(--border); gap: 6px; }
+#main-view { display: flex; flex-direction: column; height: 100vh; min-height: 0; }
+.topbar { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-bottom: 1px solid var(--border); gap: 6px; }
 .topbar .title { font-weight: 600; }
 .topbar .top-actions { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.selectors { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.selectors { flex: 0 0 auto; display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 .selectors label { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }
 .selectors .row2 { display: flex; gap: 5px; align-items: center; }
 .selectors .row2 select { flex: 1; min-width: 0; }
 .error { color: var(--danger); padding: 6px 8px; font-size: 12px; white-space: pre-wrap; }
-#error-bar { border-bottom: 1px solid var(--border); }
-#chat { flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 8px; overflow-x: hidden; }
+#error-bar { flex: 0 0 auto; border-bottom: 1px solid var(--border); }
+#chat { flex: 1; min-height: 0; padding: 8px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; overflow-x: hidden; }
 .empty { color: var(--muted); padding: 18px 8px; text-align: center; }
 .empty p { margin: 6px 0; }
-.msg { max-width: 100%; }
+.msg { max-width: 100%; content-visibility: auto; contain-intrinsic-size: auto 48px; }
 .msg.user { align-self: flex-end; max-width: 92%; }
 .msg.user .bubble { background: var(--bubble-user); padding: 6px 9px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
 .msg.assistant { align-self: stretch; }
@@ -1098,7 +1103,7 @@ input:focus, select:focus, textarea:focus { outline: 1px solid var(--focus); out
 .msg.thinking summary { cursor: pointer; user-select: none; }
 .msg.thinking pre { white-space: pre-wrap; word-break: break-word; margin: 6px 0 2px; font-size: 11px; max-height: 220px; overflow: auto; }
 .msg.error { color: var(--danger); font-size: 12px; }
-.tool { display: flex; gap: 6px; align-items: baseline; font-size: 11px; color: var(--muted); padding: 1px 2px; min-width: 0; }
+.tool { content-visibility: auto; contain-intrinsic-size: auto 24px; display: flex; gap: 6px; align-items: baseline; font-size: 11px; color: var(--muted); padding: 1px 2px; min-width: 0; }
 .tool-name { white-space: nowrap; }
 .tool-args { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--vscode-editor-font-family, monospace); opacity: .85; flex: 1; min-width: 0; }
 .tool.done .tool-name { opacity: .75; }
@@ -1114,7 +1119,7 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
 .approval-head { font-size: 12px; margin-bottom: 4px; }
 .approval-args { margin: 0 0 6px; font-size: 11px; white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow: auto; font-family: var(--vscode-editor-font-family, monospace); }
 .approval-actions { display: flex; gap: 6px; }
-#composer { position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--border); padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 5px; }
+#composer { flex: 0 0 auto; background: var(--bg); border-top: 1px solid var(--border); padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 5px; }
 #input { resize: vertical; min-height: 54px; max-height: 200px; }
 .composer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .composer-actions #status { margin-right: auto; font-size: 11px; }
@@ -1144,7 +1149,7 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
   </div>
   <div class="selectors">
     <label>项目<select id="project-select"></select></label>
-    <label>代理<select id="agent-select"></select></label>
+    <label>智能体<select id="agent-select"></select></label>
     <div class="row2">
       <select id="session-select" title="与 Adelie 桌面版共享的会话"></select>
       <button id="new-session-btn" class="primary" title="在当前 VS Code 工作区新建对话">＋ 新对话</button>
@@ -1223,42 +1228,112 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
     select.value = value || "";
   }
 
+  let chatEntries = [];
+  let chatGeneration = null;
+  let chatEmptyNode = null;
+  let chatEmptyKey = "";
+  let chatApprovalsEl = null;
+  let chatApprovalsHtml = "";
+
+  function createNode(html) {
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html;
+    return tpl.content.firstElementChild;
+  }
+
+  function itemHtml(it) {
+    if (it.kind === "user") {
+      return '<div class="msg user"><div class="bubble">' + esc(it.text).replace(/\\n/g, "<br>") + "</div></div>";
+    }
+    if (it.kind === "assistant") {
+      return '<div class="msg assistant"><div class="bubble">' + renderMessage(it.text) +
+        (it.streaming ? '<span class="blink">▍</span>' : "") + "</div></div>";
+    }
+    if (it.kind === "thinking") {
+      return '<details class="msg thinking"' + (it.streaming ? " open" : "") + "><summary>思考过程</summary><pre>" +
+        esc(it.text) + "</pre></details>";
+    }
+    if (it.kind === "tool") {
+      return '<div class="tool' + (it.done ? " done" : "") + '"><span class="tool-name">' +
+        (it.done ? "✓" : "⚙") + " " + esc(it.name || "tool") + '</span><span class="tool-args">' +
+        esc(it.text || "") + "</span></div>";
+    }
+    return '<div class="msg error">' + esc(it.text) + "</div>";
+  }
+
+  function clearChat() {
+    for (const entry of chatEntries) entry.node.remove();
+    chatEntries = [];
+    if (chatEmptyNode) { chatEmptyNode.remove(); chatEmptyNode = null; }
+    chatEmptyKey = "";
+    if (chatApprovalsEl) chatApprovalsEl.innerHTML = "";
+    chatApprovalsHtml = "";
+  }
+
   function renderChat(t) {
     const chat = $("chat");
-    const nearBottom = (window.innerHeight + window.scrollY) >= document.documentElement.scrollHeight - 90;
-    let html = "";
+    if (!chatApprovalsEl) {
+      chatApprovalsEl = document.createElement("div");
+      chatApprovalsEl.id = "chat-approvals";
+      chatApprovalsEl.style.display = "contents";
+      chat.appendChild(chatApprovalsEl);
+    }
+    const generation = t.generation == null ? 0 : t.generation;
+    if (chatGeneration !== generation) {
+      chatGeneration = generation;
+      clearChat();
+    }
+    const nearBottom = (chat.scrollHeight - chat.scrollTop - chat.clientHeight) < 90;
     const items = t.items || [];
-    if (!items.length && !(t.pendingApprovals && t.pendingApprovals.length)) {
-      html = '<div class="empty"><p>Adelie</p><p>选择历史会话继续聊天，或点「＋ 新对话」开始。<br>项目、代理和会话与 Adelie 桌面版同步。</p>' +
-        (t.running ? "<p>Adelie 正在运行…</p>" : "") + "</div>";
-    } else {
-      for (const it of items) {
-        if (it.kind === "user") {
-          html += '<div class="msg user"><div class="bubble">' + esc(it.text).replace(/\\n/g, "<br>") + "</div></div>";
-        } else if (it.kind === "assistant") {
-          html += '<div class="msg assistant"><div class="bubble">' + renderMessage(it.text) +
-            (it.streaming ? '<span class="blink">▍</span>' : "") + "</div></div>";
-        } else if (it.kind === "thinking") {
-          html += '<details class="msg thinking"' + (it.streaming ? " open" : "") + "><summary>思考过程</summary><pre>" +
-            esc(it.text) + "</pre></details>";
-        } else if (it.kind === "tool") {
-          html += '<div class="tool' + (it.done ? " done" : "") + '"><span class="tool-name">' +
-            (it.done ? "✓" : "⚙") + " " + esc(it.name || "tool") + '</span><span class="tool-args">' +
-            esc(it.text || "") + "</span></div>";
-        } else {
-          html += '<div class="msg error">' + esc(it.text) + "</div>";
-        }
+    const approvals = t.pendingApprovals || [];
+    const approvalsHtml = approvals.map((a) =>
+      '<div class="approval"><div class="approval-head">等待审批：<b>' + esc(a.name) +
+      '</b></div><pre class="approval-args">' + esc(a.arguments) +
+      '</pre><div class="approval-actions"><button class="primary" data-approve="allow" data-id="' +
+      esc(a.toolCallId) + '">允许</button><button class="danger" data-approve="deny" data-id="' +
+      esc(a.toolCallId) + '">拒绝</button></div></div>'
+    ).join("");
+
+    if (!items.length && !approvals.length) {
+      const key = t.running ? "running" : "idle";
+      if (chatEmptyKey !== key) {
+        const html = '<div class="empty"><p>Adelie</p><p>选择历史会话继续聊天，或点「＋ 新对话」开始。<br>项目、智能体和会话与 Adelie 桌面版同步。</p>' +
+          (t.running ? "<p>Adelie 正在运行…</p>" : "") + "</div>";
+        const node = createNode(html);
+        if (chatEmptyNode) chatEmptyNode.replaceWith(node);
+        else chat.insertBefore(node, chatApprovalsEl);
+        chatEmptyNode = node;
+        chatEmptyKey = key;
+      }
+    } else if (chatEmptyNode) {
+      chatEmptyNode.remove();
+      chatEmptyNode = null;
+      chatEmptyKey = "";
+    }
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const key = it.id + ":" + (it.rev == null ? 0 : it.rev);
+      if (i < chatEntries.length && chatEntries[i].key === key) continue;
+      const node = createNode(itemHtml(it));
+      if (i < chatEntries.length) {
+        chatEntries[i].node.replaceWith(node);
+        chatEntries[i] = { key: key, node: node };
+      } else {
+        chat.insertBefore(node, chatApprovalsEl);
+        chatEntries.push({ key: key, node: node });
       }
     }
-    for (const a of (t.pendingApprovals || [])) {
-      html += '<div class="approval"><div class="approval-head">等待审批：<b>' + esc(a.name) +
-        '</b></div><pre class="approval-args">' + esc(a.arguments) +
-        '</pre><div class="approval-actions"><button class="primary" data-approve="allow" data-id="' +
-        esc(a.toolCallId) + '">允许</button><button class="danger" data-approve="deny" data-id="' +
-        esc(a.toolCallId) + '">拒绝</button></div></div>';
+    while (chatEntries.length > items.length) {
+      const last = chatEntries.pop();
+      last.node.remove();
     }
-    chat.innerHTML = html;
-    if (nearBottom) window.scrollTo(0, document.documentElement.scrollHeight);
+
+    if (approvalsHtml !== chatApprovalsHtml) {
+      chatApprovalsHtml = approvalsHtml;
+      chatApprovalsEl.innerHTML = approvalsHtml;
+    }
+    if (nearBottom) chat.scrollTop = chat.scrollHeight;
   }
 
   function render() {
