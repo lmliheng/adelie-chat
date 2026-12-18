@@ -945,6 +945,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private getHtml(webview: vscode.Webview): string {
     const nonce = randomBytes(16).toString("base64");
+    const pkg = this.context.extension?.packageJSON as { version?: string } | undefined;
+    const version = pkg?.version ?? "";
     const csp = [
       "default-src 'none'",
       `style-src ${webview.cspSource} 'unsafe-inline'`,
@@ -1008,7 +1010,6 @@ input:focus, select:focus, textarea:focus { outline: 1px solid var(--focus); out
 .topbar { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-bottom: 1px solid var(--border); gap: 6px; }
 .topbar .title { font-weight: 600; }
 .topbar .top-actions { display: flex; align-items: center; gap: 4px; min-width: 0; }
-#user-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 110px; font-size: 11px; }
 .selectors { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 .selectors label { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }
 .selectors .row2 { display: flex; gap: 5px; align-items: center; }
@@ -1067,9 +1068,8 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
 </div>
 <div id="main-view" class="hidden">
   <div class="topbar">
-    <div class="title">Adelie</div>
+    <div class="title" id="version-label">v${version}</div>
     <div class="top-actions">
-      <span id="user-label" class="muted"></span>
       <button id="refresh-btn" title="刷新项目和会话">↻</button>
       <button id="logout-btn" title="退出登录">退出</button>
     </div>
@@ -1204,7 +1204,6 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
       $("login-error").textContent = state.loginError || "";
       return;
     }
-    $("user-label").textContent = state.user ? (state.user.displayName || state.user.userId) : "";
     fillSelect($("project-select"), (state.projects || []).map((p) => ({
       value: p.projectId,
       label: p.name ? p.name + " (" + p.projectId + ")" : p.projectId,
