@@ -1037,15 +1037,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   --bg: var(--vscode-sideBar-background, var(--vscode-editor-background));
   --fg: var(--vscode-foreground);
   --muted: var(--vscode-descriptionForeground);
-  --border: var(--vscode-panel-border, rgba(128,128,128,.35));
+  --border: var(--vscode-panel-border, rgba(128,128,128,.28));
+  --hairline: var(--vscode-widget-border, rgba(128,128,128,.18));
   --input-bg: var(--vscode-input-background);
   --input-fg: var(--vscode-input-foreground);
   --btn: var(--vscode-button-background);
   --btn-fg: var(--vscode-button-foreground);
   --btn-hover: var(--vscode-button-hoverBackground);
   --danger: var(--vscode-errorForeground, #e5534b);
-  --code-bg: var(--vscode-textCodeBlock-background, rgba(128,128,128,.16));
+  --code-bg: var(--vscode-textCodeBlock-background, rgba(128,128,128,.14));
   --bubble-user: var(--vscode-textBlockQuote-background, rgba(0,122,204,.14));
+  --surface: rgba(128,128,128,.08);
+  --surface-hover: rgba(128,128,128,.16);
   --focus: var(--vscode-focusBorder);
 }
 * { box-sizing: border-box; }
@@ -1059,69 +1062,117 @@ body {
 .hidden { display: none !important; }
 .muted { color: var(--muted); }
 button {
-  background: var(--vscode-button-secondaryBackground, rgba(128,128,128,.22));
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  background: var(--vscode-button-secondaryBackground, rgba(128,128,128,.18));
   color: var(--vscode-button-secondaryForeground, var(--fg));
-  border: 1px solid transparent; border-radius: 4px; padding: 3px 8px; cursor: pointer;
-  font: inherit; white-space: nowrap;
+  border: 1px solid transparent; border-radius: 6px; padding: 4px 10px; cursor: pointer;
+  font: inherit; line-height: 1.35; min-height: 26px; white-space: nowrap;
+  transition: background .12s ease, border-color .12s ease;
 }
-button:hover { background: var(--vscode-button-secondaryHoverBackground, rgba(128,128,128,.32)); }
+button:hover { background: var(--vscode-button-secondaryHoverBackground, rgba(128,128,128,.28)); }
 button.primary { background: var(--btn); color: var(--btn-fg); }
 button.primary:hover { background: var(--btn-hover); }
 button.danger { color: var(--danger); }
-button:disabled { opacity: .55; cursor: default; }
+button:disabled { opacity: .5; cursor: default; }
+button.icon-btn {
+  width: 26px; height: 26px; padding: 0; min-height: 26px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--muted);
+}
+button.icon-btn:hover { background: var(--surface-hover); color: var(--fg); }
+button.soft-btn {
+  background: transparent; color: var(--fg);
+  border: 1px solid var(--border); border-radius: 5px;
+  padding: 2px 8px; min-height: 26px; font-size: 12px;
+}
+button.soft-btn:hover { background: var(--surface-hover); border-color: var(--vscode-focusBorder); }
 input, select, textarea {
   background: var(--input-bg); color: var(--input-fg);
-  border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; font: inherit;
-  width: 100%;
+  border: 1px solid var(--vscode-input-border, var(--border)); border-radius: 5px;
+  padding: 4px 7px; font: inherit; width: 100%;
 }
+select { padding-right: 4px; }
 input:focus, select:focus, textarea:focus { outline: 1px solid var(--focus); outline-offset: -1px; }
-#login-view { padding: 14px 12px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
-#login-view h2 { margin: 0; font-size: 16px; }
-#login-view label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
-#login-view input { color: var(--input-fg); }
+#login-view { padding: 20px 16px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+#login-view h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: .2px; }
+#login-view label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+#login-view input { color: var(--input-fg); padding: 6px 8px; }
+#login-view button { min-height: 30px; }
 #main-view { display: flex; flex-direction: column; height: 100vh; min-height: 0; }
-.topbar { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-bottom: 1px solid var(--border); gap: 6px; }
-.topbar .title { font-weight: 600; }
-.topbar .top-actions { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.selectors { flex: 0 0 auto; display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
-.selectors label { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }
-.selectors .row2 { display: flex; gap: 5px; align-items: center; }
-.selectors .row2 select { flex: 1; min-width: 0; }
-.error { color: var(--danger); padding: 6px 8px; font-size: 12px; white-space: pre-wrap; }
-#error-bar { flex: 0 0 auto; border-bottom: 1px solid var(--border); }
-#chat { flex: 1; min-height: 0; padding: 8px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; overflow-x: hidden; }
-.empty { color: var(--muted); padding: 18px 8px; text-align: center; }
-.empty p { margin: 6px 0; }
+.topbar {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+  padding: 9px 12px; border-bottom: 1px solid var(--hairline); gap: 8px;
+}
+.brand { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.brand-name { font-weight: 600; font-size: 13px; letter-spacing: .2px; }
+.version-chip {
+  font-size: 10px; line-height: 1.5; color: var(--muted);
+  background: var(--surface); border: 1px solid var(--hairline);
+  border-radius: 999px; padding: 0 6px;
+}
+.conn-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
+  background: var(--vscode-testing-iconPassed, #3fb950);
+}
+.conn-dot.warn { background: var(--vscode-charts-yellow, #d7a01a); }
+.top-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.selectors {
+  flex: 0 0 auto; display: flex; flex-direction: column; gap: 7px;
+  padding: 9px 12px 10px; border-bottom: 1px solid var(--hairline);
+}
+.field-row { display: flex; gap: 7px; align-items: flex-end; min-width: 0; }
+.field { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; font-size: 11px; color: var(--muted); }
+.field > span { padding-left: 1px; letter-spacing: .02em; }
+.field select { font-size: 12px; min-height: 26px; }
+.session-field { flex: 1; }
+.error { color: var(--danger); padding: 6px 12px; font-size: 12px; white-space: pre-wrap; }
+#error-bar { flex: 0 0 auto; border-bottom: 1px solid var(--hairline); }
+#chat { flex: 1; min-height: 0; padding: 12px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; overflow-x: hidden; }
+.empty { color: var(--muted); padding: 18px 8px; text-align: center; margin: auto 0; line-height: 1.7; }
+.empty p { margin: 4px 0; }
+.empty p:first-child { font-weight: 600; color: var(--fg); font-size: 14px; margin-bottom: 2px; }
 .msg { max-width: 100%; content-visibility: auto; contain-intrinsic-size: auto 48px; }
 .msg.user { align-self: flex-end; max-width: 92%; }
-.msg.user .bubble { background: var(--bubble-user); padding: 6px 9px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
+.msg.user .bubble {
+  background: var(--bubble-user); padding: 7px 10px; border-radius: 10px 10px 4px 10px;
+  white-space: pre-wrap; word-break: break-word; line-height: 1.55;
+}
 .msg.assistant { align-self: stretch; }
-.msg.assistant .bubble { padding: 0 2px; word-break: break-word; }
+.msg.assistant .bubble { padding: 0 1px; word-break: break-word; line-height: 1.55; }
 .msg.assistant p { margin: 0 0 6px; }
 .msg.assistant p:last-child { margin-bottom: 0; }
-.msg.thinking { border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; color: var(--muted); font-size: 12px; }
+.msg.thinking {
+  border: 1px solid var(--hairline); border-radius: 6px; padding: 5px 9px;
+  color: var(--muted); font-size: 12px; background: var(--surface);
+}
 .msg.thinking summary { cursor: pointer; user-select: none; }
 .msg.thinking pre { white-space: pre-wrap; word-break: break-word; margin: 6px 0 2px; font-size: 11px; max-height: 220px; overflow: auto; }
 .msg.error { color: var(--danger); font-size: 12px; }
-.tool { content-visibility: auto; contain-intrinsic-size: auto 24px; display: flex; gap: 6px; align-items: baseline; font-size: 11px; color: var(--muted); padding: 1px 2px; min-width: 0; }
-.tool-name { white-space: nowrap; }
+.tool {
+  content-visibility: auto; contain-intrinsic-size: auto 24px; display: flex; gap: 6px;
+  align-items: baseline; font-size: 11px; color: var(--muted);
+  padding: 2px 4px; min-width: 0; border-radius: 4px;
+}
+.tool-name { white-space: nowrap; font-weight: 500; }
 .tool-args { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--vscode-editor-font-family, monospace); opacity: .85; flex: 1; min-width: 0; }
 .tool.done .tool-name { opacity: .75; }
-.codeblock { border: 1px solid var(--border); border-radius: 6px; margin: 6px 0; overflow: hidden; background: var(--code-bg); }
-.codehead { display: flex; justify-content: space-between; align-items: center; padding: 2px 6px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--border); }
-.codehead button { padding: 0 6px; font-size: 11px; }
-.codeblock pre { margin: 0; padding: 7px 8px; overflow-x: auto; font-family: var(--vscode-editor-font-family, monospace); font-size: 12px; line-height: 1.45; }
+.codeblock { border: 1px solid var(--hairline); border-radius: 6px; margin: 6px 0; overflow: hidden; background: var(--code-bg); }
+.codehead { display: flex; justify-content: space-between; align-items: center; padding: 2px 8px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--hairline); }
+.codehead button { padding: 0 6px; font-size: 11px; min-height: 20px; background: transparent; }
+.codeblock pre { margin: 0; padding: 8px 9px; overflow-x: auto; font-family: var(--vscode-editor-font-family, monospace); font-size: 12px; line-height: 1.45; }
 code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95em; background: var(--code-bg); padding: 0 3px; border-radius: 3px; }
 .codeblock code { background: none; padding: 0; font-size: inherit; }
 .blink { animation: blink 1s steps(2) infinite; opacity: .8; }
 @keyframes blink { 50% { opacity: 0; } }
-.approval { border: 1px solid var(--border); border-left: 3px solid var(--vscode-charts-yellow, #d7a01a); border-radius: 6px; padding: 7px 8px; background: rgba(128,128,128,.08); }
-.approval-head { font-size: 12px; margin-bottom: 4px; }
-.approval-args { margin: 0 0 6px; font-size: 11px; white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow: auto; font-family: var(--vscode-editor-font-family, monospace); }
+.approval {
+  border: 1px solid var(--border); border-left: 3px solid var(--vscode-charts-yellow, #d7a01a);
+  border-radius: 7px; padding: 9px 10px; background: var(--surface);
+}
+.approval-head { font-size: 12px; margin-bottom: 5px; }
+.approval-args { margin: 0 0 7px; font-size: 11px; white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow: auto; font-family: var(--vscode-editor-font-family, monospace); }
 .approval-actions { display: flex; gap: 6px; }
-#composer { flex: 0 0 auto; background: var(--bg); border-top: 1px solid var(--border); padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 5px; }
-#input { resize: vertical; min-height: 54px; max-height: 200px; }
-.composer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+#composer { flex: 0 0 auto; background: var(--bg); border-top: 1px solid var(--hairline); padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 7px; }
+#input { resize: vertical; min-height: 64px; max-height: 200px; padding: 8px 10px; border-radius: 8px; line-height: 1.5; }
+.composer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .composer-actions #status { margin-right: auto; font-size: 11px; }
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #3fb950; margin-left: 4px; vertical-align: middle; }
 </style>
@@ -1141,18 +1192,31 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
 </div>
 <div id="main-view" class="hidden">
   <div class="topbar">
-    <div class="title" id="version-label">v${version}</div>
+    <div class="brand">
+      <span id="conn-dot" class="conn-dot" title="已连接" aria-hidden="true"></span>
+      <span class="brand-name">Adelie</span>
+      <span class="version-chip">v${version}</span>
+    </div>
     <div class="top-actions">
-      <button id="refresh-btn" title="刷新项目和会话">↻</button>
-      <button id="logout-btn" title="退出登录">退出</button>
+      <button id="refresh-btn" class="icon-btn" title="刷新项目和会话" aria-label="刷新项目和会话">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      </button>
+      <button id="logout-btn" class="icon-btn" title="退出登录" aria-label="退出登录">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>
+      </button>
     </div>
   </div>
   <div class="selectors">
-    <label>项目<select id="project-select"></select></label>
-    <label>智能体<select id="agent-select"></select></label>
-    <div class="row2">
-      <select id="session-select" title="与 Adelie 桌面版共享的会话"></select>
-      <button id="new-session-btn" class="primary" title="在当前 VS Code 工作区新建对话">＋ 新对话</button>
+    <div class="field-row">
+      <label class="field"><span>项目</span><select id="project-select"></select></label>
+      <label class="field"><span>智能体</span><select id="agent-select"></select></label>
+    </div>
+    <div class="field-row">
+      <label class="field session-field"><span>会话</span><select id="session-select" title="与 Adelie 桌面版共享的会话"></select></label>
+      <button id="new-session-btn" class="soft-btn" title="在当前 VS Code 工作区新建对话">
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        <span>新对话</span>
+      </button>
     </div>
   </div>
   <div id="error-bar" class="error hidden"></div>
@@ -1297,7 +1361,7 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
     if (!items.length && !approvals.length) {
       const key = t.running ? "running" : "idle";
       if (chatEmptyKey !== key) {
-        const html = '<div class="empty"><p>Adelie</p><p>选择历史会话继续聊天，或点「＋ 新对话」开始。<br>项目、智能体和会话与 Adelie 桌面版同步。</p>' +
+        const html = '<div class="empty"><p>Adelie</p><p>选择历史会话继续聊天，或点「新对话」开始。<br>项目、智能体和会话与 Adelie 桌面版同步。</p>' +
           (t.running ? "<p>Adelie 正在运行…</p>" : "") + "</div>";
         const node = createNode(html);
         if (chatEmptyNode) chatEmptyNode.replaceWith(node);
@@ -1364,6 +1428,11 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
     const err = state.error || "";
     $("error-bar").textContent = err;
     $("error-bar").classList.toggle("hidden", !err);
+    const dot = $("conn-dot");
+    if (dot) {
+      dot.classList.toggle("warn", !!err);
+      dot.title = err ? "连接异常" : "已连接";
+    }
     const t = state.transcript || { items: [], running: false, status: "idle", pendingApprovals: [] };
     $("status").textContent = t.running ? (t.status === "compacting" ? "整理上下文中…" : "Adelie 正在运行…") : "";
     $("stop-btn").classList.toggle("hidden", !t.running);

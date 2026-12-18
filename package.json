@@ -2,7 +2,7 @@
   "name": "adelie-chat",
   "displayName": "Adelie Chat",
   "description": "在 VS Code 侧栏与 Adelie 智能体对话、代码补全与生成，同步 Adelie 桌面数据（项目、智能体、会话）。",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "publisher": "lmliheng",
   "license": "MIT",
   "icon": "media/icon-128.png",
@@ -52,15 +52,18 @@
       },
       {
         "command": "adelieChat.login",
-        "title": "Adelie: 登录"
+        "title": "Adelie: 登录",
+        "icon": "$(account)"
       },
       {
         "command": "adelieChat.logout",
-        "title": "Adelie: 退出登录"
+        "title": "Adelie: 退出登录",
+        "icon": "$(sign-out)"
       },
       {
         "command": "adelieChat.newSession",
-        "title": "Adelie: 新建对话"
+        "title": "Adelie: 新建对话",
+        "icon": "$(add)"
       },
       {
         "command": "adelieChat.generateCode",
@@ -72,7 +75,8 @@
       },
       {
         "command": "adelieChat.refresh",
-        "title": "Adelie: 刷新项目与会话"
+        "title": "Adelie: 刷新项目与会话",
+        "icon": "$(refresh)"
       }
     ],
     "menus": {
@@ -100,14 +104,9 @@
           "group": "navigation@2"
         },
         {
-          "command": "adelieChat.logout",
-          "when": "view == adelieChat.sidebar",
-          "group": "navigation@3"
-        },
-        {
           "command": "adelieChat.login",
           "when": "view == adelieChat.sidebar",
-          "group": "navigation@4"
+          "group": "1_account@1"
         }
       ]
     },

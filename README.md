@@ -21,9 +21,9 @@ Adelie 桌面端是单用户模式，**没有账号密码**：扩展在装着桌
 
 ## 安装
 
-构建好的包：`adelie-chat-0.1.7.vsix`（也放了一份在下载站的 `downloads/adelie-chat/` 下）。安装方式任选：
+构建好的包：`adelie-chat-0.1.8.vsix`（也放了一份在下载站的 `downloads/adelie-chat/` 下）。安装方式任选：
 
-- 命令行：`code --install-extension adelie-chat-0.1.7.vsix`
+- 命令行：`code --install-extension adelie-chat-0.1.8.vsix`
 - 或在 VS Code 扩展面板右上角「…」→「从 VSIX 安装…」。
 
 > 如果 VS Code 通过 Remote-SSH 连到 Adelie 所在主机，扩展运行在远端主机上，直接读那台主机的 `~/.adelie/data/api-token` 和 `server.lock` 自动连接。如果 VS Code 在另一台电脑上本地打开，而 Adelie 跑在别的机器上，请把服务端地址填成那台机器的 Adelie 地址，并用账号密码或粘贴对应数据根的 `api-token` 连接。
@@ -68,7 +68,7 @@ POST /api/projects/:projectId/complete   { prompt, maxTokens? }
 npm install
 npm run compile          # TypeScript → dist/
 npm test                 # 26 条单测：SSE 解析、HTTP 客户端、本机令牌发现、会话视图模型、补全提示词
-npm run package          # 生成 adelie-chat-0.1.7.vsix
+npm run package          # 生成 adelie-chat-0.1.8.vsix
 ```
 
 ## 已知边界
