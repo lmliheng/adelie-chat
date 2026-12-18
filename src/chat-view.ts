@@ -76,6 +76,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private error = "";
   private loginError = "";
   private initPromise: Promise<void> | undefined;
+  private reconnecting = false;
   private loadedOnce = false;
   private lastCacheKey = "";
   private lastCacheValue = "";
@@ -164,6 +165,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     this.logError("request", err, this.serverUrl);
+    // 本机桌面端重启后端口可能变化（桌面端每次可能挑新端口），连不上时按数据根的
+    // server.lock / api-token 重新发现一次，桌面端换了端口也能自己跟过去。
+    if (
+      this.authMode === "token" &&
+      !(err instanceof AdelieHttpError) &&
+      !(err instanceof StreamAbortedError) &&
+      !this.reconnecting
+    ) {
+      this.reconnecting = true;
+      try {
+        if (await this.discoverAndConnect(false)) {
+          this.loadedOnce = true;
+          await this.loadAll();
+          this.schedulePost(true);
+          return;
+        }
+      } finally {
+        this.reconnecting = false;
+      }
+    }
     let message = describeAdelieError(err);
     if (!(err instanceof AdelieHttpError) && this.serverUrl) {
       message = `${message}\n（服务端：${this.serverUrl}）`;
@@ -240,6 +261,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.output.appendLine(`[connect] ${new Date().toISOString()} 探测 ${base} 失败：连不上或令牌不对`);
       return false;
     }
+    this.output.appendLine(`[connect] ${new Date().toISOString()} 已连上 ${probe.baseUrl}（${probe.user.userId}）`);
     this.loginError = "";
     this.serverUrl = probe.baseUrl;
     this.user = probe.user;
@@ -268,6 +290,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   private async discoverAndConnect(load: boolean): Promise<boolean> {
     const sources = discoverLocalTokens(this.localTokenOptions());
+    if (sources.length === 0) {
+      this.output.appendLine(`[connect] ${new Date().toISOString()} 没找到本机 api-token（数据根：~/.adelie/data、~/.penguin/data 或 adelieChat.tokenFile）`);
+    }
+    for (const source of sources) {
+      this.output.appendLine(
+        `[connect] ${new Date().toISOString()} 读到本机令牌 ${source.tokenFile}，server.lock 端口 ${source.port ?? "无"}`,
+      );
+    }
     const tried = new Set<string>();
     for (const source of sources) {
       const bases: string[] = [];
