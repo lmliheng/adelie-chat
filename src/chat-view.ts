@@ -1,0 +1,1296 @@
+/**
+ * 侧栏 Webview：显示 Adelie 的项目 / 代理 / 会话（与桌面版同一服务端数据），
+ * 流式渲染当前会话，并转发用户操作到 AdelieClient。
+ */
+import { randomBytes } from "node:crypto";
+import * as os from "node:os";
+import * as vscode from "vscode";
+import {
+  AdelieAuthError,
+  AdelieClient,
+  AdelieHttpError,
+  StreamAbortedError,
+  describeAdelieError,
+} from "./client";
+import { discoverLocalTokens } from "./local-auth";
+import type {
+  AdelieUser,
+  AgentSummary,
+  OmniMessage,
+  ProjectSummary,
+  ServerEvent,
+  SessionInfo,
+  SseFrame,
+} from "./client";
+import { Transcript } from "./transcript";
+
+const COOKIE_KEY = "adelieChat.cookie";
+const TOKEN_KEY = "adelieChat.localToken";
+const STATE_SERVER = "adelieChat.serverUrl";
+const DEFAULT_SERVER_URL = "http://localhost:4000";
+const STATE_USER = "adelieChat.user";
+const STATE_PROJECT = "adelieChat.projectId";
+const STATE_AGENT = "adelieChat.agentId";
+const STATE_SESSION = "adelieChat.sessionId";
+
+interface ViewState {
+  serverUrl: string;
+  loggedIn: boolean;
+  user: AdelieUser | null;
+  loginError: string;
+  error: string;
+  projects: Array<{ projectId: string; name?: string }>;
+  agents: Array<{ agentId: string; name?: string; description?: string }>;
+  sessions: Array<{
+    sessionId: string;
+    title?: string;
+    status?: string;
+    lastActiveAt?: string;
+  }>;
+  selectedProjectId: string;
+  selectedAgentId: string;
+  selectedSessionId: string;
+  transcript: ReturnType<Transcript["snapshot"]>;
+}
+
+export class ChatViewProvider implements vscode.WebviewViewProvider {
+  public static readonly viewId = "adelieChat.sidebar";
+
+  private webviewView: vscode.WebviewView | undefined;
+  private client: AdelieClient | null = null;
+  private authMode: "cookie" | "token" | null = null;
+  private user: AdelieUser | null = null;
+  private serverUrl: string;
+  private projects: ProjectSummary[] = [];
+  private agents: AgentSummary[] = [];
+  private sessions: SessionInfo[] = [];
+  private selectedProjectId = "";
+  private selectedAgentId = "";
+  private selectedSessionId = "";
+  private transcript = new Transcript();
+  private streamAbort: AbortController | null = null;
+  private streamGen = 0;
+  private streamSessionId = "";
+  private postTimer: ReturnType<typeof setTimeout> | undefined;
+  private error = "";
+  private loginError = "";
+  private initPromise: Promise<void> | undefined;
+  private loadedOnce = false;
+  private lastCacheKey = "";
+  private lastCacheValue = "";
+
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly output: vscode.OutputChannel,
+  ) {
+    const config = vscode.workspace.getConfiguration("adelieChat");
+    this.serverUrl =
+      this.context.globalState.get<string>(STATE_SERVER) ||
+      config.get<string>("serverUrl", DEFAULT_SERVER_URL).trim() ||
+      DEFAULT_SERVER_URL;
+    this.selectedProjectId = this.context.globalState.get<string>(STATE_PROJECT) ?? "";
+    this.selectedAgentId = this.context.globalState.get<string>(STATE_AGENT) ?? "";
+    this.selectedSessionId = this.context.globalState.get<string>(STATE_SESSION) ?? "";
+  }
+
+  private ensureInit(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        if (this.client) return;
+        const user = this.context.globalState.get<AdelieUser>(STATE_USER);
+        const cookie = await this.context.secrets.get(COOKIE_KEY);
+        if (cookie && user) {
+          this.authMode = "cookie";
+          this.client = new AdelieClient({
+            baseUrl: this.serverUrl,
+            cookie,
+            userId: user.userId,
+          });
+          this.user = user;
+          return;
+        }
+        const token = await this.context.secrets.get(TOKEN_KEY);
+        if (token && user) {
+          this.authMode = "token";
+          this.client = new AdelieClient({
+            baseUrl: this.serverUrl,
+            token,
+            userId: user.userId,
+          });
+          this.user = user;
+          return;
+        }
+        // 没有存过的凭据：看看这台机器上有没有 Adelie 桌面端的数据根，有令牌就直接连上。
+        await this.discoverAndConnect(false);
+      })();
+    }
+    return this.initPromise;
+  }
+
+  resolveWebviewView(webviewView: vscode.WebviewView): void {
+    this.webviewView = webviewView;
+    webviewView.webview.options = { enableScripts: true };
+    webviewView.webview.html = this.getHtml(webviewView.webview);
+    webviewView.webview.onDidReceiveMessage((msg: unknown) => {
+      void this.onWebviewMessage(msg as Record<string, any>);
+    });
+    webviewView.onDidDispose(() => {
+      if (this.webviewView === webviewView) this.webviewView = undefined;
+    });
+  }
+
+  private setError(message: string): void {
+    this.error = message;
+  }
+
+  private async handleError(err: unknown): Promise<void> {
+    if (err instanceof AdelieAuthError) {
+      if (this.authMode === "token") {
+        // 本机令牌每次服务端启动都会换新：重新从数据根读一份再试一次。
+        if (await this.discoverAndConnect(false)) {
+          this.loadedOnce = true;
+          await this.loadAll();
+          this.schedulePost(true);
+          return;
+        }
+        await this.clearLogin(
+          "本机令牌已失效（Adelie 重启后会换新令牌），也没能重新读到新的令牌，请重新连接。",
+        );
+        return;
+      }
+      await this.clearLogin("登录已过期，请重新登录。");
+      return;
+    }
+    this.setError(describeAdelieError(err));
+    this.schedulePost(true);
+  }
+
+  /** 清掉所有会话相关的内存状态（项目/代理/会话选择、消息记录、流）。 */
+  private resetConversationState(keepSelection = false): void {
+    this.closeStream();
+    this.projects = [];
+    this.agents = [];
+    this.sessions = [];
+    if (!keepSelection) {
+      this.selectedProjectId = "";
+      this.selectedAgentId = "";
+      this.selectedSessionId = "";
+    }
+    this.transcript.reset();
+    this.loadedOnce = false;
+  }
+
+  private async clearLogin(message?: string): Promise<void> {
+    this.resetConversationState();
+    this.client = null;
+    this.authMode = null;
+    this.user = null;
+    this.loginError = message ?? "";
+    await this.context.secrets.delete(COOKIE_KEY);
+    await this.context.secrets.delete(TOKEN_KEY);
+    await this.context.globalState.update(STATE_USER, undefined);
+    this.schedulePost(true);
+  }
+
+  /** `adelieChat.tokenFile` 设置值与默认数据根一起交给发现逻辑。 */
+  private localTokenOptions(): { tokenFile?: string; env: NodeJS.ProcessEnv; homedir: string } {
+    const tokenFile = vscode.workspace.getConfiguration("adelieChat").get<string>("tokenFile", "");
+    return {
+      ...(tokenFile && tokenFile.trim() ? { tokenFile } : {}),
+      env: process.env,
+      homedir: os.homedir(),
+    };
+  }
+
+  /** 用本机 API 令牌连接指定服务端；成功则记住令牌并设为当前会话。 */
+  private async connectWithToken(baseUrl: string, token: string, load: boolean): Promise<boolean> {
+    const probe = await AdelieClient.probeToken(baseUrl, token);
+    if (!probe) return false;
+    this.loginError = "";
+    this.serverUrl = probe.baseUrl;
+    this.user = probe.user;
+    this.authMode = "token";
+    await this.context.secrets.store(TOKEN_KEY, token);
+    await this.context.secrets.delete(COOKIE_KEY);
+    await this.context.globalState.update(STATE_SERVER, probe.baseUrl);
+    await this.context.globalState.update(STATE_USER, probe.user);
+    this.client = new AdelieClient({
+      baseUrl: probe.baseUrl,
+      token,
+      userId: probe.user.userId,
+    });
+    this.resetConversationState(!load);
+    if (load) {
+      this.loadedOnce = true;
+      await this.loadAll();
+      this.schedulePost(true);
+    }
+    return true;
+  }
+
+  /**
+   * 免密连接本机 Adelie 桌面端/服务端：读数据根里的 `api-token`，用 `server.lock`
+   * 里记的端口（没有锁时退回当前配置的服务端地址）试 `/api/me`，成功后即以该令牌工作。
+   */
+  private async discoverAndConnect(load: boolean): Promise<boolean> {
+    const sources = discoverLocalTokens(this.localTokenOptions());
+    const tried = new Set<string>();
+    for (const source of sources) {
+      const bases: string[] = [];
+      if (source.port !== null) bases.push(`http://localhost:${source.port}`);
+      bases.push(this.serverUrl);
+      for (const base of bases) {
+        const key = base.trim().replace(/\/+$/, "");
+        if (tried.has(key)) continue;
+        tried.add(key);
+        if (await this.connectWithToken(key, source.token, load)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** 手动粘贴的令牌：先试表单里的服务端地址，再试本机数据根锁里的端口。 */
+  private async connectWithPastedToken(serverUrl: string, token: string): Promise<boolean> {
+    const bases: string[] = [serverUrl];
+    for (const source of discoverLocalTokens(this.localTokenOptions())) {
+      if (source.port !== null) bases.push(`http://localhost:${source.port}`);
+    }
+    const tried = new Set<string>();
+    for (const base of bases) {
+      const key = base.trim().replace(/\/+$/, "");
+      if (!key || tried.has(key)) continue;
+      tried.add(key);
+      if (await this.connectWithToken(key, token, true)) return true;
+    }
+    return false;
+  }
+
+  private async onWebviewMessage(msg: Record<string, any>): Promise<void> {
+    await this.ensureInit();
+    switch (msg?.type) {
+      case "ready": {
+        if (this.client && !this.loadedOnce) {
+          this.loadedOnce = true;
+          await this.loadAll();
+        }
+        this.schedulePost(true);
+        return;
+      }
+      case "login": {
+        const serverUrl = typeof msg.serverUrl === "string" ? msg.serverUrl : this.serverUrl;
+        const userId = typeof msg.userId === "string" ? msg.userId.trim() : "";
+        const password = typeof msg.password === "string" ? msg.password : "";
+        if (!serverUrl.trim() || !userId || !password) {
+          this.loginError = "请填写服务端地址、账号和密码。";
+          this.schedulePost(true);
+          return;
+        }
+        await this.doLogin(serverUrl, userId, password);
+        return;
+      }
+      case "tokenLogin": {
+        const token = typeof msg.token === "string" ? msg.token.trim() : "";
+        const serverUrl =
+          typeof msg.serverUrl === "string" && msg.serverUrl.trim()
+            ? msg.serverUrl.trim()
+            : this.serverUrl;
+        const ok = token
+          ? await this.connectWithPastedToken(serverUrl, token)
+          : await this.discoverAndConnect(true);
+        if (!ok) {
+          this.loginError = token
+            ? "这个令牌连不上 Adelie 服务端，请检查服务端地址和令牌。"
+            : "没找到本机 Adelie 桌面端的令牌（默认在 ~/.adelie/data/api-token），也可能桌面端没在运行。可以在 Adelie 设置里查看或复制本机令牌，或改用账号密码。";
+          this.schedulePost(true);
+        }
+        return;
+      }
+      case "logout":
+        await this.clearLogin();
+        return;
+      case "selectProject":
+        await this.selectProject(String(msg.projectId ?? ""));
+        return;
+      case "selectAgent":
+        await this.selectAgent(String(msg.agentId ?? ""));
+        return;
+      case "selectSession":
+        await this.selectSession(String(msg.sessionId ?? ""));
+        return;
+      case "newSession":
+        await this.newSession();
+        return;
+      case "refresh":
+        await this.refresh();
+        return;
+      case "send":
+        await this.sendMessage(String(msg.text ?? ""));
+        return;
+      case "abort":
+        await this.abortCurrent();
+        return;
+      case "approve":
+        await this.approve(String(msg.toolCallId ?? ""), msg.decision === "allow" ? "allow" : "deny");
+        return;
+      case "copy":
+        if (typeof msg.text === "string") await vscode.env.clipboard.writeText(msg.text);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private async doLogin(serverUrl: string, userId: string, password: string): Promise<void> {
+    this.loginError = "";
+    try {
+      const result = await AdelieClient.login(serverUrl, userId, password);
+      this.serverUrl = result.baseUrl;
+      this.user = result.user;
+      this.authMode = "cookie";
+      await this.context.secrets.store(COOKIE_KEY, result.cookie);
+      await this.context.secrets.delete(TOKEN_KEY);
+      await this.context.globalState.update(STATE_SERVER, result.baseUrl);
+      await this.context.globalState.update(STATE_USER, result.user);
+      this.client = new AdelieClient({
+        baseUrl: result.baseUrl,
+        cookie: result.cookie,
+        userId: result.user.userId,
+      });
+      this.resetConversationState();
+      this.loadedOnce = true;
+      await this.loadAll();
+      this.schedulePost(true);
+    } catch (err) {
+      this.loginError = describeAdelieError(err);
+      this.schedulePost(true);
+    }
+  }
+
+  private async loadAll(): Promise<void> {
+    if (!this.client) return;
+    try {
+      this.projects = await this.client.listProjects();
+      if (
+        !this.selectedProjectId ||
+        !this.projects.some((p) => p.projectId === this.selectedProjectId)
+      ) {
+        this.selectedProjectId = this.projects[0]?.projectId ?? "";
+      }
+      await this.context.globalState.update(STATE_PROJECT, this.selectedProjectId);
+      await this.loadAgents();
+    } catch (err) {
+      await this.handleError(err);
+    }
+  }
+
+  private async loadAgents(): Promise<void> {
+    if (!this.client) return;
+    if (!this.selectedProjectId) {
+      this.agents = [];
+      this.selectedAgentId = "";
+      this.sessions = [];
+      this.selectedSessionId = "";
+      return;
+    }
+    try {
+      this.agents = await this.client.listAgents(this.selectedProjectId);
+      if (
+        !this.selectedAgentId ||
+        !this.agents.some((a) => a.agentId === this.selectedAgentId)
+      ) {
+        this.selectedAgentId = this.agents[0]?.agentId ?? "";
+      }
+      await this.context.globalState.update(STATE_AGENT, this.selectedAgentId);
+      await this.loadSessions();
+    } catch (err) {
+      await this.handleError(err);
+    }
+  }
+
+  private async loadSessions(): Promise<void> {
+    if (!this.client) return;
+    if (!this.selectedProjectId || !this.selectedAgentId) {
+      this.sessions = [];
+      this.selectedSessionId = "";
+      this.transcript.reset();
+      return;
+    }
+    try {
+      this.sessions = await this.client.listSessions(
+        this.selectedProjectId,
+        this.selectedAgentId,
+      );
+      if (
+        this.selectedSessionId &&
+        !this.sessions.some((s) => s.sessionId === this.selectedSessionId)
+      ) {
+        this.selectedSessionId = "";
+      }
+      if (!this.selectedSessionId && this.sessions.length > 0) {
+        this.selectedSessionId = this.sessions[0]!.sessionId;
+      }
+      await this.context.globalState.update(STATE_SESSION, this.selectedSessionId);
+      if (this.selectedSessionId && this.streamSessionId !== this.selectedSessionId) {
+        await this.openSession(this.selectedSessionId);
+      }
+      this.schedulePost(true);
+    } catch (err) {
+      await this.handleError(err);
+    }
+  }
+
+  private async selectProject(projectId: string): Promise<void> {
+    if (!projectId || projectId === this.selectedProjectId) return;
+    this.selectedProjectId = projectId;
+    this.selectedAgentId = "";
+    this.selectedSessionId = "";
+    this.closeStream();
+    this.transcript.reset();
+    await this.context.globalState.update(STATE_PROJECT, projectId);
+    await this.loadAgents();
+    this.schedulePost(true);
+  }
+
+  private async selectAgent(agentId: string): Promise<void> {
+    if (!agentId || agentId === this.selectedAgentId) return;
+    this.selectedAgentId = agentId;
+    this.selectedSessionId = "";
+    this.closeStream();
+    this.transcript.reset();
+    await this.context.globalState.update(STATE_AGENT, agentId);
+    await this.loadSessions();
+    this.schedulePost(true);
+  }
+
+  private async selectSession(sessionId: string): Promise<void> {
+    if (!sessionId) {
+      this.selectedSessionId = "";
+      this.closeStream();
+      this.transcript.reset();
+      await this.context.globalState.update(STATE_SESSION, "");
+      this.schedulePost(true);
+      return;
+    }
+    if (sessionId === this.selectedSessionId && this.streamSessionId === sessionId) return;
+    await this.openSession(sessionId);
+  }
+
+  private async newSession(): Promise<boolean> {
+    if (!this.client) return false;
+    if (!this.selectedProjectId || !this.selectedAgentId) {
+      this.setError("请先选择项目和代理。");
+      this.schedulePost(true);
+      return false;
+    }
+    try {
+      const workspace = this.currentWorkspacePath();
+      let session: SessionInfo;
+      try {
+        session = await this.client.createSession(
+          this.selectedProjectId,
+          this.selectedAgentId,
+          workspace,
+        );
+      } catch (err) {
+        // 服务端看不到这个工作区目录（扩展与 Adelie 不在同一台机器）时退回临时工作区。
+        if (workspace && err instanceof AdelieHttpError && err.status === 400) {
+          session = await this.client.createSession(
+            this.selectedProjectId,
+            this.selectedAgentId,
+          );
+        } else {
+          throw err;
+        }
+      }
+      this.sessions = [session, ...this.sessions.filter((s) => s.sessionId !== session.sessionId)];
+      this.selectedSessionId = session.sessionId;
+      this.error = "";
+      await this.context.globalState.update(STATE_SESSION, session.sessionId);
+      await this.openSession(session.sessionId);
+      return true;
+    } catch (err) {
+      await this.handleError(err);
+      return false;
+    }
+  }
+
+  private currentWorkspacePath(): string | undefined {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    const fsPath = folder?.uri?.fsPath;
+    return folder?.uri?.scheme === "file" && fsPath ? fsPath : undefined;
+  }
+
+  private closeStream(): void {
+    this.streamAbort?.abort();
+    this.streamAbort = null;
+    this.streamGen += 1;
+    this.streamSessionId = "";
+  }
+
+  private async openSession(sessionId: string): Promise<void> {
+    if (!this.client) return;
+    this.closeStream();
+    const gen = this.streamGen;
+    const client = this.client;
+    this.selectedSessionId = sessionId;
+    this.streamSessionId = sessionId;
+    this.error = "";
+    await this.context.globalState.update(STATE_SESSION, sessionId);
+    this.transcript.reset();
+    const row = this.sessions.find((s) => s.sessionId === sessionId);
+    this.transcript.setTitle(row?.title);
+    this.schedulePost(true);
+
+    const ac = new AbortController();
+    this.streamAbort = ac;
+
+    let historyReady = false;
+    let buffering = true;
+    let resyncing = false;
+    const buffered: SseFrame[] = [];
+
+    const process = (frame: SseFrame): void => {
+      if (gen !== this.streamGen) return;
+      if (frame.event === "ping") return;
+      try {
+        if (frame.event === "server_event" || frame.event === "server-event") {
+          const ev = JSON.parse(frame.data) as ServerEvent;
+          if (ev.type === "resync_required") {
+            void resync();
+            return;
+          }
+          this.transcript.applyServerEvent(ev);
+          if (ev.type === "session_title" && typeof ev.title === "string") {
+            const s = this.sessions.find((x) => x.sessionId === sessionId);
+            if (s) s.title = ev.title;
+          } else if (ev.type === "task_state" && typeof ev.state === "string") {
+            const s = this.sessions.find((x) => x.sessionId === sessionId);
+            if (s) s.status = ev.state;
+          }
+          this.schedulePost();
+        } else {
+          const omni = JSON.parse(frame.data) as OmniMessage;
+          this.transcript.applyMessage(omni);
+          this.schedulePost();
+        }
+      } catch {
+        // 忽略解析不了的帧
+      }
+    };
+
+    const resync = async (): Promise<void> => {
+      if (resyncing || gen !== this.streamGen) return;
+      resyncing = true;
+      buffering = true;
+      try {
+        const data = await client.getMessages(sessionId);
+        if (gen !== this.streamGen) return;
+        this.transcript.applyHistory(data.messages);
+        if (data.live?.fragments) {
+          for (const frag of data.live.fragments) this.transcript.applyMessage(frag);
+        }
+        const replay = buffered.splice(0);
+        buffering = false;
+        for (const f of replay) {
+          if (buffering) buffered.push(f);
+          else process(f);
+        }
+        this.schedulePost(true);
+      } catch (err) {
+        buffering = false;
+        if (gen === this.streamGen) await this.handleError(err);
+      } finally {
+        resyncing = false;
+      }
+    };
+
+    const onFrame = (frame: SseFrame): void => {
+      if (gen !== this.streamGen) return;
+      if (!historyReady || buffering) {
+        buffered.push(frame);
+        return;
+      }
+      process(frame);
+    };
+
+    // 先连 SSE，历史到达前的帧先缓冲，再回放（与 Web 端的 connect-first 流程一致）。
+    void this.streamLoop(client, sessionId, gen, ac.signal, onFrame);
+
+    try {
+      const data = await client.getMessages(sessionId);
+      if (gen !== this.streamGen) return;
+      this.transcript.applyHistory(data.messages);
+      if (data.live?.fragments) {
+        for (const frag of data.live.fragments) this.transcript.applyMessage(frag);
+      }
+    } catch (err) {
+      if (gen === this.streamGen) await this.handleError(err);
+    }
+    if (gen !== this.streamGen) return;
+    historyReady = true;
+    buffering = false;
+    const replay = buffered.splice(0);
+    for (const f of replay) {
+      if (buffering) buffered.push(f);
+      else process(f);
+    }
+    this.schedulePost(true);
+  }
+
+  private async streamLoop(
+    client: AdelieClient,
+    sessionId: string,
+    gen: number,
+    signal: AbortSignal,
+    onFrame: (frame: SseFrame) => void,
+  ): Promise<void> {
+    let lastEventId = "";
+    let backoff = 300;
+    while (!signal.aborted && gen === this.streamGen) {
+      try {
+        await client.streamSession(sessionId, {
+          signal,
+          ...(lastEventId ? { lastEventId } : {}),
+          onOpen: () => {
+            backoff = 300;
+          },
+          onFrame: (frame) => {
+            if (frame.id) lastEventId = frame.id;
+            onFrame(frame);
+          },
+        });
+        backoff = 300;
+      } catch (err) {
+        if (gen !== this.streamGen || signal.aborted) return;
+        if (err instanceof StreamAbortedError) return;
+        if (err instanceof AdelieHttpError) {
+          if (err.status === 401) {
+            await this.clearLogin("登录已过期，请重新登录。");
+            return;
+          }
+          if (err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429) {
+            if (gen === this.streamGen) {
+              this.setError(
+                err.status === 404
+                  ? "会话不存在，可能已在 Adelie 里被删除。"
+                  : describeAdelieError(err),
+              );
+              this.schedulePost(true);
+            }
+            return;
+          }
+        }
+      }
+      // 连接断开或长时间无数据：等一会儿带上 Last-Event-ID 重连。
+      await sleep(backoff, signal);
+      backoff = Math.min(backoff * 2, 5000);
+    }
+  }
+
+  private async sendMessage(text: string): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed || !this.client) return;
+    try {
+      if (!this.selectedSessionId) {
+        const ok = await this.newSession();
+        if (!ok || !this.selectedSessionId) {
+          await this.webviewView?.webview.postMessage({ type: "sendFailed" });
+          return;
+        }
+      }
+      if (this.streamSessionId !== this.selectedSessionId) {
+        await this.openSession(this.selectedSessionId);
+      }
+      await this.client.postTask(this.selectedSessionId, trimmed);
+      this.error = "";
+      await this.webviewView?.webview.postMessage({ type: "sent" });
+      this.schedulePost(true);
+    } catch (err) {
+      await this.handleError(err);
+      await this.webviewView?.webview.postMessage({ type: "sendFailed" });
+    }
+  }
+
+  private async abortCurrent(): Promise<void> {
+    if (!this.client || !this.selectedSessionId) return;
+    try {
+      await this.client.abortSession(this.selectedSessionId);
+    } catch (err) {
+      await this.handleError(err);
+    }
+  }
+
+  private async approve(toolCallId: string, decision: "allow" | "deny"): Promise<void> {
+    if (!this.client || !this.selectedSessionId || !toolCallId) return;
+    try {
+      await this.client.approve(this.selectedSessionId, toolCallId, decision);
+      this.transcript.resolveApproval(toolCallId);
+      this.schedulePost(true);
+    } catch (err) {
+      await this.handleError(err);
+    }
+  }
+
+  private async refresh(): Promise<void> {
+    if (!this.client) return;
+    try {
+      const [projects, agents] = await Promise.all([
+        this.client.listProjects(),
+        this.selectedProjectId ? this.client.listAgents(this.selectedProjectId) : [],
+      ]);
+      this.projects = projects;
+      if (!projects.some((p) => p.projectId === this.selectedProjectId)) {
+        this.selectedProjectId = projects[0]?.projectId ?? "";
+      }
+      this.agents = agents;
+      if (!agents.some((a) => a.agentId === this.selectedAgentId)) {
+        this.selectedAgentId = agents[0]?.agentId ?? "";
+      }
+      await this.loadSessions();
+      if (this.selectedSessionId && this.streamSessionId === this.selectedSessionId) {
+        // 手动刷新时顺便拉一次历史（流保持不动）
+        const data = await this.client.getMessages(this.selectedSessionId);
+        if (this.selectedSessionId && this.streamSessionId === this.selectedSessionId) {
+          this.transcript.applyHistory(data.messages);
+          if (data.live?.fragments) {
+            for (const frag of data.live.fragments) this.transcript.applyMessage(frag);
+          }
+        }
+      }
+      this.error = "";
+      this.schedulePost(true);
+    } catch (err) {
+      await this.handleError(err);
+    }
+  }
+
+  private buildState(): ViewState {
+    return {
+      serverUrl: this.serverUrl,
+      loggedIn: this.client !== null,
+      user: this.user,
+      loginError: this.loginError,
+      error: this.error,
+      projects: this.projects.map((p) => ({ projectId: p.projectId, ...(p.name ? { name: p.name } : {}) })),
+      agents: this.agents.map((a) => ({
+        agentId: a.agentId,
+        ...(a.name ? { name: a.name } : {}),
+        ...(a.description ? { description: a.description } : {}),
+      })),
+      sessions: this.sessions.map((s) => ({
+        sessionId: s.sessionId,
+        ...(s.title ? { title: s.title } : {}),
+        ...(s.status ? { status: s.status } : {}),
+        ...(s.lastActiveAt ? { lastActiveAt: s.lastActiveAt } : {}),
+      })),
+      selectedProjectId: this.selectedProjectId,
+      selectedAgentId: this.selectedAgentId,
+      selectedSessionId: this.selectedSessionId,
+      transcript: this.transcript.snapshot(),
+    };
+  }
+
+  private schedulePost(immediate = false): void {
+    if (!this.webviewView) return;
+    if (immediate) {
+      if (this.postTimer) {
+        clearTimeout(this.postTimer);
+        this.postTimer = undefined;
+      }
+      void this.postState();
+      return;
+    }
+    if (this.postTimer) return;
+    this.postTimer = setTimeout(() => {
+      this.postTimer = undefined;
+      void this.postState();
+    }, 70);
+  }
+
+  private async postState(): Promise<void> {
+    if (!this.webviewView) return;
+    try {
+      await this.webviewView.webview.postMessage({ type: "state", state: this.buildState() });
+    } catch {
+      // webview 已销毁
+    }
+  }
+
+  /** 供命令与内联补全拿「已登录客户端 + 当前项目」；未登录时弹出提示并聚焦侧栏。 */
+  async completionBackend(): Promise<{ client: AdelieClient; projectId: string } | null> {
+    await this.ensureInit();
+    if (!this.client) {
+      const choice = await vscode.window.showInformationMessage(
+        "尚未连接 Adelie，请先在侧栏连接桌面端或登录服务端。",
+        "打开侧栏",
+      );
+      if (choice) await vscode.commands.executeCommand("workbench.view.extension.adelieChat");
+      return null;
+    }
+    if (!this.projects.length) {
+      try {
+        this.projects = await this.client.listProjects();
+        if (!this.selectedProjectId || !this.projects.some((p) => p.projectId === this.selectedProjectId)) {
+          this.selectedProjectId = this.projects[0]?.projectId ?? "";
+        }
+      } catch (err) {
+        void vscode.window.showErrorMessage(`Adelie：${describeAdelieError(err)}`);
+        return null;
+      }
+    }
+    const projectId = this.selectedProjectId || this.projects[0]?.projectId || "";
+    if (!projectId) {
+      void vscode.window.showErrorMessage("Adelie 里没有可用的项目，请先创建项目。");
+      return null;
+    }
+    return { client: this.client, projectId };
+  }
+
+  /** 在命令面板触发「登录」时，把焦点带到侧栏并让输入框准备好。 */
+  async focusForLogin(): Promise<void> {
+    await vscode.commands.executeCommand("workbench.view.extension.adelieChat");
+    await this.webviewView?.show?.(true);
+  }
+
+  /** 启动时静默读取已保存的登录状态，不触发界面弹窗。 */
+  async initialize(): Promise<void> {
+    await this.ensureInit();
+  }
+
+  async logoutFromCommand(): Promise<void> {
+    await this.ensureInit();
+    await this.clearLogin();
+  }
+
+  async newSessionFromCommand(): Promise<void> {
+    await this.ensureInit();
+    await vscode.commands.executeCommand("workbench.view.extension.adelieChat");
+    await this.newSession();
+  }
+
+  /** 触发一次补全，带简单的同位置缓存，避免 VS Code 重复询问同一位置。 */
+  async completeOnce(
+    projectId: string,
+    prompt: string,
+    maxTokens: number,
+    cacheKey: string,
+    signal: AbortSignal,
+  ): Promise<string> {
+    if (cacheKey && cacheKey === this.lastCacheKey) return this.lastCacheValue;
+    const backend = this.client;
+    if (!backend) return "";
+    try {
+      const result = await backend.complete(projectId, prompt, maxTokens, signal);
+      if (!result.ok || typeof result.text !== "string") {
+        this.output.appendLine(
+          `[complete] 模型没有给出结果：${result.cause ?? "failed"} ${result.error ?? ""}`,
+        );
+        return "";
+      }
+      if (cacheKey) {
+        this.lastCacheKey = cacheKey;
+        this.lastCacheValue = result.text;
+      }
+      return result.text;
+    } catch (err) {
+      if (!(err instanceof StreamAbortedError)) {
+        this.output.appendLine(`[complete] 请求失败：${describeAdelieError(err)}`);
+      }
+      throw err;
+    }
+  }
+
+  outputLine(line: string): void {
+    this.output.appendLine(line);
+  }
+
+  private getHtml(webview: vscode.Webview): string {
+    const nonce = randomBytes(16).toString("base64");
+    const csp = [
+      "default-src 'none'",
+      `style-src ${webview.cspSource} 'unsafe-inline'`,
+      `script-src 'nonce-${nonce}'`,
+      `img-src ${webview.cspSource} https: data:`,
+    ].join("; ");
+    return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+:root {
+  --bg: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  --fg: var(--vscode-foreground);
+  --muted: var(--vscode-descriptionForeground);
+  --border: var(--vscode-panel-border, rgba(128,128,128,.35));
+  --input-bg: var(--vscode-input-background);
+  --input-fg: var(--vscode-input-foreground);
+  --btn: var(--vscode-button-background);
+  --btn-fg: var(--vscode-button-foreground);
+  --btn-hover: var(--vscode-button-hoverBackground);
+  --danger: var(--vscode-errorForeground, #e5534b);
+  --code-bg: var(--vscode-textCodeBlock-background, rgba(128,128,128,.16));
+  --bubble-user: var(--vscode-textBlockQuote-background, rgba(0,122,204,.14));
+  --focus: var(--vscode-focusBorder);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
+body {
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size, 13px);
+  line-height: 1.5;
+  display: flex; flex-direction: column; min-height: 100vh;
+}
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+button {
+  background: var(--vscode-button-secondaryBackground, rgba(128,128,128,.22));
+  color: var(--vscode-button-secondaryForeground, var(--fg));
+  border: 1px solid transparent; border-radius: 4px; padding: 3px 8px; cursor: pointer;
+  font: inherit; white-space: nowrap;
+}
+button:hover { background: var(--vscode-button-secondaryHoverBackground, rgba(128,128,128,.32)); }
+button.primary { background: var(--btn); color: var(--btn-fg); }
+button.primary:hover { background: var(--btn-hover); }
+button.danger { color: var(--danger); }
+button:disabled { opacity: .55; cursor: default; }
+input, select, textarea {
+  background: var(--input-bg); color: var(--input-fg);
+  border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; font: inherit;
+  width: 100%;
+}
+input:focus, select:focus, textarea:focus { outline: 1px solid var(--focus); outline-offset: -1px; }
+#login-view { padding: 14px 12px; display: flex; flex-direction: column; gap: 10px; }
+#login-view h2 { margin: 0; font-size: 16px; }
+#login-view label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+#login-view input { color: var(--input-fg); }
+#main-view { display: flex; flex-direction: column; min-height: 100vh; }
+.topbar { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-bottom: 1px solid var(--border); gap: 6px; }
+.topbar .title { font-weight: 600; }
+.topbar .top-actions { display: flex; align-items: center; gap: 4px; min-width: 0; }
+#user-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 110px; font-size: 11px; }
+.selectors { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.selectors label { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }
+.selectors .row2 { display: flex; gap: 5px; align-items: center; }
+.selectors .row2 select { flex: 1; min-width: 0; }
+.error { color: var(--danger); padding: 6px 8px; font-size: 12px; white-space: pre-wrap; }
+#error-bar { border-bottom: 1px solid var(--border); }
+#chat { flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 8px; overflow-x: hidden; }
+.empty { color: var(--muted); padding: 18px 8px; text-align: center; }
+.empty p { margin: 6px 0; }
+.msg { max-width: 100%; }
+.msg.user { align-self: flex-end; max-width: 92%; }
+.msg.user .bubble { background: var(--bubble-user); padding: 6px 9px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
+.msg.assistant { align-self: stretch; }
+.msg.assistant .bubble { padding: 0 2px; word-break: break-word; }
+.msg.assistant p { margin: 0 0 6px; }
+.msg.assistant p:last-child { margin-bottom: 0; }
+.msg.thinking { border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; color: var(--muted); font-size: 12px; }
+.msg.thinking summary { cursor: pointer; user-select: none; }
+.msg.thinking pre { white-space: pre-wrap; word-break: break-word; margin: 6px 0 2px; font-size: 11px; max-height: 220px; overflow: auto; }
+.msg.error { color: var(--danger); font-size: 12px; }
+.tool { display: flex; gap: 6px; align-items: baseline; font-size: 11px; color: var(--muted); padding: 1px 2px; min-width: 0; }
+.tool-name { white-space: nowrap; }
+.tool-args { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--vscode-editor-font-family, monospace); opacity: .85; flex: 1; min-width: 0; }
+.tool.done .tool-name { opacity: .75; }
+.codeblock { border: 1px solid var(--border); border-radius: 6px; margin: 6px 0; overflow: hidden; background: var(--code-bg); }
+.codehead { display: flex; justify-content: space-between; align-items: center; padding: 2px 6px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--border); }
+.codehead button { padding: 0 6px; font-size: 11px; }
+.codeblock pre { margin: 0; padding: 7px 8px; overflow-x: auto; font-family: var(--vscode-editor-font-family, monospace); font-size: 12px; line-height: 1.45; }
+code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95em; background: var(--code-bg); padding: 0 3px; border-radius: 3px; }
+.codeblock code { background: none; padding: 0; font-size: inherit; }
+.blink { animation: blink 1s steps(2) infinite; opacity: .8; }
+@keyframes blink { 50% { opacity: 0; } }
+.approval { border: 1px solid var(--border); border-left: 3px solid var(--vscode-charts-yellow, #d7a01a); border-radius: 6px; padding: 7px 8px; background: rgba(128,128,128,.08); }
+.approval-head { font-size: 12px; margin-bottom: 4px; }
+.approval-args { margin: 0 0 6px; font-size: 11px; white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow: auto; font-family: var(--vscode-editor-font-family, monospace); }
+.approval-actions { display: flex; gap: 6px; }
+#composer { position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--border); padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 5px; }
+#input { resize: vertical; min-height: 54px; max-height: 200px; }
+.composer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.composer-actions #status { margin-right: auto; font-size: 11px; }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #3fb950; margin-left: 4px; vertical-align: middle; }
+</style>
+</head>
+<body>
+<div id="login-view" class="hidden">
+  <h2>Adelie</h2>
+  <p class="muted" style="margin:0;font-size:12px;">Adelie 桌面端就在这台电脑上运行时不需要账号密码——扩展会读取本机数据根的 api-token 自动免密连接。连不上时可以点「免密连接桌面端」，或用账号密码登录服务端。</p>
+  <label>服务端地址<input id="login-server" type="text" placeholder="http://localhost:4000" spellcheck="false"></label>
+  <label>本机 API 令牌（留空自动读取 ~/.adelie/data/api-token）<input id="login-token" type="password" placeholder="留空自动读取" autocomplete="off" spellcheck="false"></label>
+  <button id="token-btn" class="primary">免密连接桌面端</button>
+  <div class="muted" style="margin:0;font-size:11px;text-align:center;">— 或者用账号密码 —</div>
+  <label>账号<input id="login-user" type="text" autocomplete="username" spellcheck="false"></label>
+  <label>密码<input id="login-pass" type="password" autocomplete="current-password"></label>
+  <button id="login-btn">登录</button>
+  <div id="login-error" class="error"></div>
+</div>
+<div id="main-view" class="hidden">
+  <div class="topbar">
+    <div class="title">Adelie</div>
+    <div class="top-actions">
+      <span id="user-label" class="muted"></span>
+      <button id="refresh-btn" title="刷新项目和会话">↻</button>
+      <button id="logout-btn" title="退出登录">退出</button>
+    </div>
+  </div>
+  <div class="selectors">
+    <label>项目<select id="project-select"></select></label>
+    <label>代理<select id="agent-select"></select></label>
+    <div class="row2">
+      <select id="session-select" title="与 Adelie 桌面版共享的会话"></select>
+      <button id="new-session-btn" class="primary" title="在当前 VS Code 工作区新建对话">＋ 新对话</button>
+    </div>
+  </div>
+  <div id="error-bar" class="error hidden"></div>
+  <div id="chat"></div>
+  <div id="composer">
+    <textarea id="input" rows="3" placeholder="发送消息给 Adelie…（Enter 发送，Shift+Enter 换行）"></textarea>
+    <div class="composer-actions">
+      <span id="status" class="muted"></span>
+      <button id="stop-btn" class="hidden danger">停止</button>
+      <button id="send-btn" class="primary">发送</button>
+    </div>
+  </div>
+</div>
+<script nonce="${nonce}">
+(function () {
+  const vscode = acquireVsCodeApi();
+  const $ = (id) => document.getElementById(id);
+  let state = null;
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
+      c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === '"' ? "&quot;" : "&#39;"
+    ));
+  }
+
+  function renderPlain(s) {
+    return "<p>" + esc(s).replace(/\\n/g, "<br>") + "</p>";
+  }
+
+  function renderInline(s) {
+    let h = esc(s);
+    h = h.replace(/\`([^\`\\n]+)\`/g, "<code>$1</code>");
+    h = h.replace(/\\*\\*([^*\\n]+)\\*\\*/g, "<strong>$1</strong>");
+    return h;
+  }
+
+  function renderMessage(text) {
+    const out = [];
+    const src = String(text == null ? "" : text);
+    let i = 0;
+    while (i < src.length) {
+      const start = src.indexOf("\`\`\`", i);
+      if (start === -1) {
+        out.push(renderPlainWithInline(src.slice(i)));
+        break;
+      }
+      if (start > i) out.push(renderPlainWithInline(src.slice(i, start)));
+      const lineEnd = src.indexOf("\\n", start + 3);
+      const lang = lineEnd === -1 ? src.slice(start + 3).trim() : src.slice(start + 3, lineEnd).trim();
+      const bodyStart = lineEnd === -1 ? src.length : lineEnd + 1;
+      const close = src.indexOf("\`\`\`", bodyStart);
+      const code = close === -1 ? src.slice(bodyStart) : src.slice(bodyStart, close);
+      out.push('<div class="codeblock"><div class="codehead"><span>' + esc(lang || "code") +
+        '</span><button class="copy-btn" title="复制代码">复制</button></div><pre><code>' +
+        esc(code) + "</code></pre></div>");
+      i = close === -1 ? src.length : close + 3;
+    }
+    return out.join("");
+  }
+
+  function renderPlainWithInline(s) {
+    if (!s) return "";
+    return "<p>" + renderInline(s).replace(/\\n/g, "<br>") + "</p>";
+  }
+
+  function fillSelect(select, options, value) {
+    const sig = JSON.stringify([options, value]);
+    if (select.dataset.sig === sig) return;
+    select.dataset.sig = sig;
+    select.innerHTML = options.map((o) =>
+      '<option value="' + esc(o.value) + '"' + (o.value === value ? " selected" : "") + ">" + esc(o.label) + "</option>"
+    ).join("");
+    select.value = value || "";
+  }
+
+  function renderChat(t) {
+    const chat = $("chat");
+    const nearBottom = (window.innerHeight + window.scrollY) >= document.documentElement.scrollHeight - 90;
+    let html = "";
+    const items = t.items || [];
+    if (!items.length && !(t.pendingApprovals && t.pendingApprovals.length)) {
+      html = '<div class="empty"><p>Adelie</p><p>选择历史会话继续聊天，或点「＋ 新对话」开始。<br>项目、代理和会话与 Adelie 桌面版同步。</p>' +
+        (t.running ? "<p>Adelie 正在运行…</p>" : "") + "</div>";
+    } else {
+      for (const it of items) {
+        if (it.kind === "user") {
+          html += '<div class="msg user"><div class="bubble">' + esc(it.text).replace(/\\n/g, "<br>") + "</div></div>";
+        } else if (it.kind === "assistant") {
+          html += '<div class="msg assistant"><div class="bubble">' + renderMessage(it.text) +
+            (it.streaming ? '<span class="blink">▍</span>' : "") + "</div></div>";
+        } else if (it.kind === "thinking") {
+          html += '<details class="msg thinking"' + (it.streaming ? " open" : "") + "><summary>思考过程</summary><pre>" +
+            esc(it.text) + "</pre></details>";
+        } else if (it.kind === "tool") {
+          html += '<div class="tool' + (it.done ? " done" : "") + '"><span class="tool-name">' +
+            (it.done ? "✓" : "⚙") + " " + esc(it.name || "tool") + '</span><span class="tool-args">' +
+            esc(it.text || "") + "</span></div>";
+        } else {
+          html += '<div class="msg error">' + esc(it.text) + "</div>";
+        }
+      }
+    }
+    for (const a of (t.pendingApprovals || [])) {
+      html += '<div class="approval"><div class="approval-head">等待审批：<b>' + esc(a.name) +
+        '</b></div><pre class="approval-args">' + esc(a.arguments) +
+        '</pre><div class="approval-actions"><button class="primary" data-approve="allow" data-id="' +
+        esc(a.toolCallId) + '">允许</button><button class="danger" data-approve="deny" data-id="' +
+        esc(a.toolCallId) + '">拒绝</button></div></div>';
+    }
+    chat.innerHTML = html;
+    if (nearBottom) window.scrollTo(0, document.documentElement.scrollHeight);
+  }
+
+  function render() {
+    if (!state) return;
+    const loggedIn = !!state.loggedIn;
+    $("login-view").classList.toggle("hidden", loggedIn);
+    $("main-view").classList.toggle("hidden", !loggedIn);
+    if (!loggedIn) {
+      const serverInput = $("login-server");
+      if (document.activeElement !== serverInput) serverInput.value = state.serverUrl || "";
+      $("login-error").textContent = state.loginError || "";
+      return;
+    }
+    $("user-label").textContent = state.user ? (state.user.displayName || state.user.userId) : "";
+    fillSelect($("project-select"), (state.projects || []).map((p) => ({
+      value: p.projectId,
+      label: p.name ? p.name + " (" + p.projectId + ")" : p.projectId,
+    })), state.selectedProjectId);
+    fillSelect($("agent-select"), (state.agents || []).map((a) => ({
+      value: a.agentId,
+      label: a.name ? a.name + " (" + a.agentId + ")" : a.agentId,
+    })), state.selectedAgentId);
+    const sessionOptions = [{ value: "", label: (state.sessions || []).length ? "— 选择会话 —" : "（暂无会话）" }]
+      .concat((state.sessions || []).map((s) => ({
+        value: s.sessionId,
+        label: (s.title || "新对话") + (s.status === "running" ? " ●" : ""),
+      })));
+    fillSelect($("session-select"), sessionOptions, state.selectedSessionId);
+    const err = state.error || "";
+    $("error-bar").textContent = err;
+    $("error-bar").classList.toggle("hidden", !err);
+    const t = state.transcript || { items: [], running: false, status: "idle", pendingApprovals: [] };
+    $("status").textContent = t.running ? (t.status === "compacting" ? "整理上下文中…" : "Adelie 正在运行…") : "";
+    $("stop-btn").classList.toggle("hidden", !t.running);
+    renderChat(t);
+  }
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg) return;
+    if (msg.type === "state") {
+      state = msg.state;
+      render();
+    } else if (msg.type === "sent") {
+      $("input").value = "";
+      $("send-btn").disabled = false;
+    } else if (msg.type === "sendFailed") {
+      $("send-btn").disabled = false;
+    }
+  });
+
+  function post(msg) { vscode.postMessage(msg); }
+  function send() {
+    const el = $("input");
+    const text = el.value.trim();
+    if (!text) return;
+    $("send-btn").disabled = true;
+    post({ type: "send", text: text });
+    setTimeout(() => { $("send-btn").disabled = false; }, 4000);
+  }
+
+  function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => post({ type: "copy", text: text }));
+        return;
+      }
+    } catch (e) {}
+    post({ type: "copy", text: text });
+  }
+
+  $("login-btn").addEventListener("click", () => post({
+    type: "login",
+    serverUrl: $("login-server").value,
+    userId: $("login-user").value,
+    password: $("login-pass").value,
+  }));
+  ["login-server", "login-user", "login-pass"].forEach((id) => {
+    $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("login-btn").click(); });
+  });
+  $("token-btn").addEventListener("click", () => post({
+    type: "tokenLogin",
+    serverUrl: $("login-server").value,
+    token: $("login-token").value,
+  }));
+  ["login-server", "login-token"].forEach((id) => {
+    $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("token-btn").click(); });
+  });
+  $("logout-btn").addEventListener("click", () => post({ type: "logout" }));
+  $("refresh-btn").addEventListener("click", () => post({ type: "refresh" }));
+  $("new-session-btn").addEventListener("click", () => post({ type: "newSession" }));
+  $("project-select").addEventListener("change", (e) => post({ type: "selectProject", projectId: e.target.value }));
+  $("agent-select").addEventListener("change", (e) => post({ type: "selectAgent", agentId: e.target.value }));
+  $("session-select").addEventListener("change", (e) => post({ type: "selectSession", sessionId: e.target.value }));
+  $("send-btn").addEventListener("click", send);
+  $("input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+  });
+  $("stop-btn").addEventListener("click", () => post({ type: "abort" }));
+  $("chat").addEventListener("click", (e) => {
+    const copy = e.target.closest && e.target.closest(".copy-btn");
+    if (copy) {
+      const block = copy.closest(".codeblock");
+      const code = block ? block.querySelector("code") : null;
+      copyText(code ? code.textContent : "");
+      copy.textContent = "已复制";
+      setTimeout(() => { copy.textContent = "复制"; }, 1200);
+      return;
+    }
+    const approve = e.target.closest && e.target.closest("[data-approve]");
+    if (approve) {
+      post({
+        type: "approve",
+        toolCallId: approve.getAttribute("data-id"),
+        decision: approve.getAttribute("data-approve"),
+      });
+    }
+  });
+
+  // 侧栏首次加载完成：宿主收到后把当前状态（登录页或会话）推过来。
+  post({ type: "ready" });
+})();
+</script>
+</body>
+</html>`;
+  }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}

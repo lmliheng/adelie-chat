@@ -1,0 +1,156 @@
+{
+  "name": "adelie-chat",
+  "displayName": "Adelie Chat",
+  "description": "在 VS Code 侧栏与 Adelie 代理对话、代码补全与生成，同步 Adelie 桌面数据（项目、代理、会话）。",
+  "version": "0.1.1",
+  "publisher": "lmliheng",
+  "license": "MIT",
+  "icon": "media/icon-128.png",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Programming Languages"
+  ],
+  "keywords": [
+    "adelie",
+    "chat",
+    "ai",
+    "copilot",
+    "completion"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:adelieChat.sidebar"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "adelieChat",
+          "title": "Adelie",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "adelieChat": [
+        {
+          "type": "webview",
+          "id": "adelieChat.sidebar",
+          "name": "Adelie Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "adelieChat.focus",
+        "title": "Adelie: 打开对话侧栏"
+      },
+      {
+        "command": "adelieChat.login",
+        "title": "Adelie: 登录"
+      },
+      {
+        "command": "adelieChat.logout",
+        "title": "Adelie: 退出登录"
+      },
+      {
+        "command": "adelieChat.newSession",
+        "title": "Adelie: 新建对话"
+      },
+      {
+        "command": "adelieChat.generateCode",
+        "title": "Adelie: 生成代码…"
+      },
+      {
+        "command": "adelieChat.editSelection",
+        "title": "Adelie: 用指令修改选中代码…"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "adelieChat.editSelection",
+          "when": "editorHasSelection",
+          "group": "adelie@1"
+        },
+        {
+          "command": "adelieChat.generateCode",
+          "when": "editorTextFocus",
+          "group": "adelie@2"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "adelieChat.generateCode",
+        "key": "ctrl+alt+g",
+        "mac": "cmd+alt+g",
+        "when": "editorTextFocus"
+      }
+    ],
+    "configuration": {
+      "title": "Adelie Chat",
+      "properties": {
+        "adelieChat.serverUrl": {
+          "type": "string",
+          "default": "http://localhost:4000",
+          "description": "Adelie 服务端地址（桌面端默认在本机 4000 端口；本机能找到 Adelie 数据根时会自动按数据根 server.lock 里的端口连接，这里作为连不上时的后备）。"
+        },
+        "adelieChat.tokenFile": {
+          "type": "string",
+          "default": "",
+          "description": "本机 Adelie 数据根的 api-token 文件路径（桌面端免密连接用）。留空自动尝试环境变量 ADELIE_HOME / PENGUIN_HOME 与 ~/.adelie/data/api-token、~/.penguin/data/api-token。"
+        },
+        "adelieChat.inlineCompletion.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "在编辑器里输入时显示 Adelie 内联代码补全（按 Tab 接受）。"
+        },
+        "adelieChat.inlineCompletion.auto": {
+          "type": "boolean",
+          "default": true,
+          "description": "输入停顿后自动请求内联补全；关闭后仅手动触发（Alt+\\ 或命令「触发内联建议」）。"
+        },
+        "adelieChat.inlineCompletion.debounceMs": {
+          "type": "number",
+          "default": 350,
+          "minimum": 100,
+          "maximum": 3000,
+          "description": "输入停顿多少毫秒后才请求内联补全。"
+        },
+        "adelieChat.inlineCompletion.maxTokens": {
+          "type": "number",
+          "default": 160,
+          "minimum": 16,
+          "maximum": 1024,
+          "description": "内联补全最多使用多少个 token。"
+        },
+        "adelieChat.codeCompletion.maxTokens": {
+          "type": "number",
+          "default": 2048,
+          "minimum": 64,
+          "maximum": 4096,
+          "description": "「生成代码」「修改选中代码」最多使用多少个 token。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "node --import tsx --test test/*.test.ts",
+    "package": "npm run compile && vsce package --no-dependencies --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
