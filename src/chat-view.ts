@@ -13,7 +13,7 @@ import {
   describeAdelieError,
   normalizeBaseUrl,
 } from "./client";
-import { discoverLocalTokens } from "./local-auth";
+import { discoverLocalTokens, tokenFileCandidates } from "./local-auth";
 import type {
   AdelieUser,
   AgentSummary,
@@ -77,6 +77,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private loginError = "";
   private initPromise: Promise<void> | undefined;
   private reconnecting = false;
+  private discoverNote = "";
   private loadedOnce = false;
   private lastCacheKey = "";
   private lastCacheValue = "";
@@ -166,9 +167,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     this.logError("request", err, this.serverUrl);
     // 本机桌面端重启后端口可能变化（桌面端每次可能挑新端口），连不上时按数据根的
-    // server.lock / api-token 重新发现一次，桌面端换了端口也能自己跟过去。
+    // server.lock / api-token 重新发现一次，桌面端换了端口也能自己跟过去；
+    // 账号密码模式也试一次，本机开着桌面端就直接切到免密连接。
+    let note = "";
     if (
-      this.authMode === "token" &&
       !(err instanceof AdelieHttpError) &&
       !(err instanceof StreamAbortedError) &&
       !this.reconnecting
@@ -184,11 +186,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       } finally {
         this.reconnecting = false;
       }
+      note = this.discoverNote;
     }
     let message = describeAdelieError(err);
     if (!(err instanceof AdelieHttpError) && this.serverUrl) {
       message = `${message}\n（服务端：${this.serverUrl}）`;
     }
+    if (note) message = `${message}\n（本机 Adelie：${note}）`;
     this.setError(message);
     this.schedulePost(true);
   }
@@ -290,8 +294,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   private async discoverAndConnect(load: boolean): Promise<boolean> {
     const sources = discoverLocalTokens(this.localTokenOptions());
+    this.discoverNote = "";
     if (sources.length === 0) {
-      this.output.appendLine(`[connect] ${new Date().toISOString()} 没找到本机 api-token（数据根：~/.adelie/data、~/.penguin/data 或 adelieChat.tokenFile）`);
+      const looked = tokenFileCandidates(this.localTokenOptions())
+        .map((c) => c.tokenFile)
+        .join("、");
+      this.discoverNote = `没找到 api-token，查过 ${looked}`;
+      this.output.appendLine(`[connect] ${new Date().toISOString()} 没找到本机 api-token（查过 ${looked}）`);
     }
     for (const source of sources) {
       this.output.appendLine(
@@ -311,6 +320,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         tried.add(key);
         if (await this.connectWithToken(key, source.token, load)) return true;
       }
+      const ports = source.port !== null ? `端口 ${source.port}` : "没有 server.lock 端口";
+      this.discoverNote = `读到令牌 ${source.tokenFile}（${ports}）但连不上，请确认桌面端已启动`;
+    }
+    if (sources.length > 0 && !this.discoverNote) {
+      this.discoverNote = "本机令牌探测失败，请确认桌面端已启动";
     }
     return false;
   }
