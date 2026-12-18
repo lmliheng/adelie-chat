@@ -189,8 +189,38 @@ async function toHttpError(res: Response): Promise<AdelieHttpError> {
   return new AdelieHttpError(res.status, code, message);
 }
 
-function trimBaseUrl(url: string): string {
-  return url.trim().replace(/\/+$/, "");
+/**
+ * 规整服务端地址：去掉末尾斜杠，并把本机回环的 `localhost` 换成 `127.0.0.1`。
+ * 有些机器 `localhost` 先解析到 `::1`，而 Adelie 服务端只监听 IPv4，直连 `127.0.0.1` 不会踩到。
+ */
+export function normalizeBaseUrl(url: string): string {
+  return url
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/^(https?:\/\/)localhost(?=[:/]|$)/i, (_m, scheme: string) => `${scheme}127.0.0.1`);
+}
+
+type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
+
+/**
+ * 连 Adelie 用的 fetch。VS Code 的扩展宿主会把 `globalThis.fetch` 换成带代理/证书补丁的版本
+ * （`@vscode/proxy-agent`）；当本机的系统代理设置被带进远端扩展宿主时，补丁会试图在远端连
+ * 那个不存在的本机代理端口，结果连本机 Adelie 也报 `fetch failed`。扩展宿主打补丁前把原生
+ * fetch 留在 `globalThis.__vscodeOriginalFetch`，这里优先用它直连，失败再用打补丁的版本兜底。
+ */
+export function fetchAdelie(input: string | URL, init?: RequestInit): Promise<Response> {
+  const g = globalThis as { fetch: FetchLike; __vscodeOriginalFetch?: FetchLike };
+  const original = g.__vscodeOriginalFetch;
+  const patched = g.fetch;
+  if (typeof original !== "function" || original === patched) {
+    return Promise.resolve().then(() => patched(input, init));
+  }
+  return Promise.resolve()
+    .then(() => original(input, init))
+    .catch((err: unknown) => {
+      if (init?.signal?.aborted) throw err;
+      return patched(input, init);
+    });
 }
 
 export class AdelieClient {
@@ -200,7 +230,7 @@ export class AdelieClient {
   readonly userId: string;
 
   constructor(options: { baseUrl: string; cookie?: string; token?: string; userId?: string }) {
-    this.baseUrl = trimBaseUrl(options.baseUrl);
+    this.baseUrl = normalizeBaseUrl(options.baseUrl);
     this.cookie = options.cookie ?? "";
     this.token = options.token ?? "";
     this.userId = options.userId ?? "";
@@ -223,10 +253,10 @@ export class AdelieClient {
     token: string,
     timeoutMs = 3000,
   ): Promise<{ user: AdelieUser; baseUrl: string } | null> {
-    const base = trimBaseUrl(baseUrl);
+    const base = normalizeBaseUrl(baseUrl);
     if (!base || !token) return null;
     try {
-      const res = await fetch(`${base}/api/me`, {
+      const res = await fetchAdelie(`${base}/api/me`, {
         headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -244,16 +274,16 @@ export class AdelieClient {
     userId: string,
     password: string,
   ): Promise<{ cookie: string; user: AdelieUser; baseUrl: string }> {
-    const base = trimBaseUrl(baseUrl);
+    const base = normalizeBaseUrl(baseUrl);
     let res: Response;
     try {
-      res = await fetch(`${base}/api/auth/login`, {
+      res = await fetchAdelie(`${base}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ userId, password }),
       });
     } catch (err) {
-      throw new Error(`连不上 Adelie 服务端 ${base}：${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(`连不上 Adelie 服务端 ${base}：${describeAdelieError(err)}`);
     }
     if (!res.ok) throw await toHttpError(res);
     const setCookies =
@@ -274,7 +304,7 @@ export class AdelieClient {
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
     let res: Response;
     try {
-      res = await fetch(this.baseUrl + path, {
+      res = await fetchAdelie(this.baseUrl + path, {
         method: options.method ?? "GET",
         headers,
         ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
@@ -408,7 +438,7 @@ export class AdelieClient {
     try {
       let res: Response;
       try {
-        res = await fetch(`${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/stream`, {
+        res = await fetchAdelie(`${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/stream`, {
           headers,
           signal: ac.signal,
         });
@@ -457,5 +487,18 @@ export function describeAdelieError(err: unknown): string {
     return err.message || `${err.status}`;
   }
   if (err instanceof StreamAbortedError) return "已取消。";
-  return err instanceof Error ? err.message : String(err);
+  if (err instanceof Error) {
+    const cause = (err as { cause?: unknown }).cause;
+    const c = cause as { code?: unknown; message?: unknown } | undefined;
+    const code = typeof c?.code === "string" ? c.code : "";
+    const detail =
+      typeof c?.message === "string" ? c.message : cause instanceof Error ? cause.message : "";
+    if (detail && code) {
+      return `${err.message}（${detail.includes(code) ? detail : `${code}: ${detail}`}）`;
+    }
+    if (detail) return `${err.message}（${detail}）`;
+    if (code) return `${err.message}（${code}）`;
+    return err.message;
+  }
+  return String(err);
 }

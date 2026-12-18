@@ -11,6 +11,7 @@ import {
   AdelieHttpError,
   StreamAbortedError,
   describeAdelieError,
+  normalizeBaseUrl,
 } from "./client";
 import { discoverLocalTokens } from "./local-auth";
 import type {
@@ -27,7 +28,7 @@ import { Transcript } from "./transcript";
 const COOKIE_KEY = "adelieChat.cookie";
 const TOKEN_KEY = "adelieChat.localToken";
 const STATE_SERVER = "adelieChat.serverUrl";
-const DEFAULT_SERVER_URL = "http://localhost:4000";
+const DEFAULT_SERVER_URL = "http://127.0.0.1:4000";
 const STATE_USER = "adelieChat.user";
 const STATE_PROJECT = "adelieChat.projectId";
 const STATE_AGENT = "adelieChat.agentId";
@@ -84,10 +85,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private readonly output: vscode.OutputChannel,
   ) {
     const config = vscode.workspace.getConfiguration("adelieChat");
-    this.serverUrl =
+    this.serverUrl = normalizeBaseUrl(
       this.context.globalState.get<string>(STATE_SERVER) ||
-      config.get<string>("serverUrl", DEFAULT_SERVER_URL).trim() ||
-      DEFAULT_SERVER_URL;
+        config.get<string>("serverUrl", DEFAULT_SERVER_URL).trim() ||
+        DEFAULT_SERVER_URL,
+    );
     this.selectedProjectId = this.context.globalState.get<string>(STATE_PROJECT) ?? "";
     this.selectedAgentId = this.context.globalState.get<string>(STATE_AGENT) ?? "";
     this.selectedSessionId = this.context.globalState.get<string>(STATE_SESSION) ?? "";
@@ -161,8 +163,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.clearLogin("登录已过期，请重新登录。");
       return;
     }
-    this.setError(describeAdelieError(err));
+    this.logError("request", err, this.serverUrl);
+    let message = describeAdelieError(err);
+    if (!(err instanceof AdelieHttpError) && this.serverUrl) {
+      message = `${message}\n（服务端：${this.serverUrl}）`;
+    }
+    this.setError(message);
     this.schedulePost(true);
+  }
+
+  /** 把完整错误（含 cause / 堆栈）写进「Adelie Chat」输出面板，方便远程排障。 */
+  private logError(context: string, err: unknown, extra?: string): void {
+    const stamp = new Date().toISOString();
+    const suffix = extra ? ` (${extra})` : "";
+    if (!(err instanceof Error)) {
+      this.output.appendLine(`${stamp} [${context}] ${String(err)}${suffix}`);
+      return;
+    }
+    this.output.appendLine(`${stamp} [${context}] ${err.name}: ${err.message}${suffix}`);
+    const cause = (err as { cause?: unknown }).cause;
+    if (cause) {
+      const c = cause as { name?: unknown; code?: unknown; message?: unknown };
+      const code = typeof c?.code === "string" && c.code ? ` [${c.code}]` : "";
+      const detail = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
+      this.output.appendLine(`  cause: ${detail}${code}`);
+    }
+    if (err.stack) {
+      for (const line of err.stack.split("\n").slice(1)) {
+        this.output.appendLine(`  ${line.trim()}`);
+      }
+    }
   }
 
   /** 清掉所有会话相关的内存状态（项目/代理/会话选择、消息记录、流）。 */
@@ -204,8 +234,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** 用本机 API 令牌连接指定服务端；成功则记住令牌并设为当前会话。 */
   private async connectWithToken(baseUrl: string, token: string, load: boolean): Promise<boolean> {
-    const probe = await AdelieClient.probeToken(baseUrl, token);
-    if (!probe) return false;
+    const base = normalizeBaseUrl(baseUrl);
+    const probe = await AdelieClient.probeToken(base, token);
+    if (!probe) {
+      this.output.appendLine(`[connect] ${new Date().toISOString()} 探测 ${base} 失败：连不上或令牌不对`);
+      return false;
+    }
     this.loginError = "";
     this.serverUrl = probe.baseUrl;
     this.user = probe.user;
@@ -237,11 +271,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const tried = new Set<string>();
     for (const source of sources) {
       const bases: string[] = [];
-      if (source.port !== null) bases.push(`http://localhost:${source.port}`);
+      if (source.port !== null) {
+        bases.push(`http://127.0.0.1:${source.port}`, `http://localhost:${source.port}`);
+      }
       bases.push(this.serverUrl);
       for (const base of bases) {
-        const key = base.trim().replace(/\/+$/, "");
-        if (tried.has(key)) continue;
+        const key = normalizeBaseUrl(base);
+        if (!key || tried.has(key)) continue;
         tried.add(key);
         if (await this.connectWithToken(key, source.token, load)) return true;
       }
@@ -253,11 +289,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async connectWithPastedToken(serverUrl: string, token: string): Promise<boolean> {
     const bases: string[] = [serverUrl];
     for (const source of discoverLocalTokens(this.localTokenOptions())) {
-      if (source.port !== null) bases.push(`http://localhost:${source.port}`);
+      if (source.port !== null) {
+        bases.push(`http://127.0.0.1:${source.port}`, `http://localhost:${source.port}`);
+      }
     }
     const tried = new Set<string>();
     for (const base of bases) {
-      const key = base.trim().replace(/\/+$/, "");
+      const key = normalizeBaseUrl(base);
       if (!key || tried.has(key)) continue;
       tried.add(key);
       if (await this.connectWithToken(key, token, true)) return true;
@@ -361,6 +399,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.loadAll();
       this.schedulePost(true);
     } catch (err) {
+      this.logError("login", err, normalizeBaseUrl(serverUrl));
       this.loginError = describeAdelieError(err);
       this.schedulePost(true);
     }
@@ -1017,7 +1056,7 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
 <div id="login-view" class="hidden">
   <h2>Adelie</h2>
   <p class="muted" style="margin:0;font-size:12px;">Adelie 桌面端就在这台电脑上运行时不需要账号密码——扩展会读取本机数据根的 api-token 自动免密连接。连不上时可以点「免密连接桌面端」，或用账号密码登录服务端。</p>
-  <label>服务端地址<input id="login-server" type="text" placeholder="http://localhost:4000" spellcheck="false"></label>
+  <label>服务端地址<input id="login-server" type="text" placeholder="http://127.0.0.1:4000" spellcheck="false"></label>
   <label>本机 API 令牌（留空自动读取 ~/.adelie/data/api-token）<input id="login-token" type="password" placeholder="留空自动读取" autocomplete="off" spellcheck="false"></label>
   <button id="token-btn" class="primary">免密连接桌面端</button>
   <div class="muted" style="margin:0;font-size:11px;text-align:center;">— 或者用账号密码 —</div>

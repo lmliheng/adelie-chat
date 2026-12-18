@@ -9,6 +9,9 @@ import {
   SseParser,
   StreamAbortedError,
   StreamTimeoutError,
+  describeAdelieError,
+  fetchAdelie,
+  normalizeBaseUrl,
 } from "../src/client";
 
 interface SeenRequest {
@@ -289,6 +292,86 @@ test("streamSession abort throws StreamAbortedError and silence throws StreamTim
   } finally {
     await srv.close();
   }
+});
+
+test("normalizeBaseUrl strips trailing slashes and turns localhost into 127.0.0.1", () => {
+  assert.equal(normalizeBaseUrl(" http://localhost:7777/ "), "http://127.0.0.1:7777");
+  assert.equal(normalizeBaseUrl("https://LOCALHOST"), "https://127.0.0.1");
+  assert.equal(normalizeBaseUrl("http://localhost.example.com:4000"), "http://localhost.example.com:4000");
+  assert.equal(normalizeBaseUrl("http://127.0.0.1:4000/"), "http://127.0.0.1:4000");
+  const client = new AdelieClient({ baseUrl: "http://localhost:7777/", token: "t" });
+  assert.equal(client.baseUrl, "http://127.0.0.1:7777");
+});
+
+test("fetchAdelie prefers the host's original fetch and only falls back to the patched one", async () => {
+  const g = globalThis as unknown as {
+    fetch: typeof fetch;
+    __vscodeOriginalFetch?: typeof fetch;
+  };
+  const origFetch = g.fetch;
+  const origVscode = g.__vscodeOriginalFetch;
+  try {
+    const calls: string[] = [];
+    const ok = () => new Response("ok");
+
+    g.fetch = async () => {
+      calls.push("patched");
+      throw new TypeError("fetch failed");
+    };
+    g.__vscodeOriginalFetch = async () => {
+      calls.push("original");
+      return ok();
+    };
+    assert.equal(await (await fetchAdelie("http://127.0.0.1:1/x")).text(), "ok");
+    assert.deepEqual(calls, ["original"]);
+
+    calls.length = 0;
+    g.__vscodeOriginalFetch = async () => {
+      calls.push("original");
+      throw new TypeError("original failed");
+    };
+    g.fetch = async () => {
+      calls.push("patched");
+      return ok();
+    };
+    assert.equal(await (await fetchAdelie("http://x")).text(), "ok");
+    assert.deepEqual(calls, ["original", "patched"]);
+
+    // 调用方主动中止时不再兜底重试
+    calls.length = 0;
+    const ac = new AbortController();
+    ac.abort();
+    g.__vscodeOriginalFetch = async () => {
+      calls.push("original");
+      throw new Error("aborted");
+    };
+    g.fetch = async () => {
+      calls.push("patched");
+      return ok();
+    };
+    await assert.rejects(() => fetchAdelie("http://x", { signal: ac.signal }));
+    assert.deepEqual(calls, ["original"]);
+  } finally {
+    g.fetch = origFetch;
+    if (origVscode === undefined) delete g.__vscodeOriginalFetch;
+    else g.__vscodeOriginalFetch = origVscode;
+  }
+});
+
+test("describeAdelieError shows the cause underlying a fetch failure", () => {
+  const refused = new TypeError("fetch failed");
+  (refused as unknown as { cause: unknown }).cause = Object.assign(
+    new Error("connect ECONNREFUSED 127.0.0.1:7890"),
+    { code: "ECONNREFUSED" },
+  );
+  assert.equal(describeAdelieError(refused), "fetch failed（connect ECONNREFUSED 127.0.0.1:7890）");
+
+  const other = new TypeError("fetch failed");
+  (other as unknown as { cause: unknown }).cause = new Error("socket hang up");
+  assert.equal(describeAdelieError(other), "fetch failed（socket hang up）");
+
+  assert.equal(describeAdelieError(new TypeError("fetch failed")), "fetch failed");
+  assert.equal(describeAdelieError(new Error("plain")), "plain");
 });
 
 after(() => {
