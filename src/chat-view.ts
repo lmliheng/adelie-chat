@@ -28,7 +28,7 @@ import { Transcript } from "./transcript";
 const COOKIE_KEY = "adelieChat.cookie";
 const TOKEN_KEY = "adelieChat.localToken";
 const STATE_SERVER = "adelieChat.serverUrl";
-const DEFAULT_SERVER_URL = "http://127.0.0.1:4000";
+const DEFAULT_SERVER_URL = "http://localhost:4000";
 const STATE_USER = "adelieChat.user";
 const STATE_PROJECT = "adelieChat.projectId";
 const STATE_AGENT = "adelieChat.agentId";
@@ -87,9 +87,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private readonly output: vscode.OutputChannel,
   ) {
     const config = vscode.workspace.getConfiguration("adelieChat");
+    const saved = this.context.globalState.get<string>(STATE_SERVER) ?? "";
     this.serverUrl = normalizeBaseUrl(
-      this.context.globalState.get<string>(STATE_SERVER) ||
-        config.get<string>("serverUrl", DEFAULT_SERVER_URL).trim() ||
+      this.explicitServerUrl() ||
+        saved ||
+        config.get<string>("serverUrl", DEFAULT_SERVER_URL) ||
         DEFAULT_SERVER_URL,
     );
     this.selectedProjectId = this.context.globalState.get<string>(STATE_PROJECT) ?? "";
@@ -244,7 +246,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await this.context.secrets.delete(COOKIE_KEY);
     await this.context.secrets.delete(TOKEN_KEY);
     await this.context.globalState.update(STATE_USER, undefined);
+    await this.context.globalState.update(STATE_SERVER, undefined);
+    this.serverUrl = this.explicitServerUrl() || DEFAULT_SERVER_URL;
     this.schedulePost(true);
+  }
+
+  /** 用户在 settings.json 里显式写过的 `adelieChat.serverUrl`（不是默认值）；没写返回空串。 */
+  private explicitServerUrl(): string {
+    const inspected = vscode.workspace
+      .getConfiguration("adelieChat")
+      .inspect<string>("serverUrl");
+    const value =
+      inspected?.workspaceFolderValue ?? inspected?.workspaceValue ?? inspected?.globalValue;
+    return typeof value === "string" && value.trim() !== "" ? normalizeBaseUrl(value) : "";
   }
 
   /** `adelieChat.tokenFile` 设置值与默认数据根一起交给发现逻辑。 */
@@ -262,7 +276,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const base = normalizeBaseUrl(baseUrl);
     const probe = await AdelieClient.probeToken(base, token);
     if (!probe) {
-      this.output.appendLine(`[connect] ${new Date().toISOString()} 探测 ${base} 失败：连不上或令牌不对`);
+      this.output.appendLine(`[connect] ${new Date().toISOString()} 探测 ${base} 失败：连不上，或返回非 200（令牌不对，或 127.0.0.1 被桌面端当作预览地址拒绝）`);
       return false;
     }
     this.output.appendLine(`[connect] ${new Date().toISOString()} 已连上 ${probe.baseUrl}（${probe.user.userId}）`);
@@ -311,7 +325,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     for (const source of sources) {
       const bases: string[] = [];
       if (source.port !== null) {
-        bases.push(`http://127.0.0.1:${source.port}`, `http://localhost:${source.port}`);
+        // 桌面端把 localhost 当作应用入口、127.0.0.1 当作预览隔离地址（/api 返回 401），
+        // 所以 localhost 必须原样试，不能改成 127.0.0.1；[::1] 兜底。
+        bases.push(
+          `http://localhost:${source.port}`,
+          `http://127.0.0.1:${source.port}`,
+          `http://[::1]:${source.port}`,
+        );
       }
       bases.push(this.serverUrl);
       for (const base of bases) {
@@ -334,7 +354,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const bases: string[] = [serverUrl];
     for (const source of discoverLocalTokens(this.localTokenOptions())) {
       if (source.port !== null) {
-        bases.push(`http://127.0.0.1:${source.port}`, `http://localhost:${source.port}`);
+        bases.push(
+          `http://localhost:${source.port}`,
+          `http://127.0.0.1:${source.port}`,
+          `http://[::1]:${source.port}`,
+        );
       }
     }
     const tried = new Set<string>();
@@ -1101,7 +1125,7 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
 <div id="login-view" class="hidden">
   <h2>Adelie</h2>
   <p class="muted" style="margin:0;font-size:12px;">Adelie 桌面端就在这台电脑上运行时不需要账号密码——扩展会读取本机数据根的 api-token 自动免密连接。连不上时可以点「免密连接桌面端」，或用账号密码登录服务端。</p>
-  <label>服务端地址<input id="login-server" type="text" placeholder="http://127.0.0.1:4000" spellcheck="false"></label>
+  <label>服务端地址<input id="login-server" type="text" placeholder="http://localhost:4000" spellcheck="false"></label>
   <label>本机 API 令牌（留空自动读取 ~/.adelie/data/api-token）<input id="login-token" type="password" placeholder="留空自动读取" autocomplete="off" spellcheck="false"></label>
   <button id="token-btn" class="primary">免密连接桌面端</button>
   <div class="muted" style="margin:0;font-size:11px;text-align:center;">— 或者用账号密码 —</div>

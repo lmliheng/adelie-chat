@@ -294,13 +294,42 @@ test("streamSession abort throws StreamAbortedError and silence throws StreamTim
   }
 });
 
-test("normalizeBaseUrl strips trailing slashes and turns localhost into 127.0.0.1", () => {
-  assert.equal(normalizeBaseUrl(" http://localhost:7777/ "), "http://127.0.0.1:7777");
-  assert.equal(normalizeBaseUrl("https://LOCALHOST"), "https://127.0.0.1");
+test("normalizeBaseUrl strips whitespace and trailing slashes without rewriting localhost", () => {
+  assert.equal(normalizeBaseUrl(" http://localhost:7777/ "), "http://localhost:7777");
+  assert.equal(normalizeBaseUrl("https://LOCALHOST"), "https://LOCALHOST");
   assert.equal(normalizeBaseUrl("http://localhost.example.com:4000"), "http://localhost.example.com:4000");
   assert.equal(normalizeBaseUrl("http://127.0.0.1:4000/"), "http://127.0.0.1:4000");
   const client = new AdelieClient({ baseUrl: "http://localhost:7777/", token: "t" });
-  assert.equal(client.baseUrl, "http://127.0.0.1:7777");
+  assert.equal(client.baseUrl, "http://localhost:7777");
+});
+
+test("probeToken keeps localhost and succeeds where 127.0.0.1 is rejected as the preview host", async () => {
+  // 桌面端绑定本机回环时：Host 为 localhost 才是应用入口，127.0.0.1 是预览隔离地址，/api 返回 401。
+  const server = http.createServer((req, res) => {
+    const host = (req.headers.host ?? "").split(":")[0];
+    if (host === "127.0.0.1") {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "unauthorized", message: "The API is not served on the preview host." } }));
+      return;
+    }
+    if (req.url === "/api/me") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ user: { userId: "admin", displayName: "liheng" } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    const probe = await AdelieClient.probeToken(`http://localhost:${port}`, "tok");
+    assert.equal(probe?.user.userId, "admin");
+    assert.equal(probe?.baseUrl, `http://localhost:${port}`);
+    assert.equal(await AdelieClient.probeToken(`http://127.0.0.1:${port}`, "tok"), null);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("fetchAdelie prefers the host's original fetch and only falls back to the patched one", async () => {

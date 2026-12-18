@@ -190,14 +190,12 @@ async function toHttpError(res: Response): Promise<AdelieHttpError> {
 }
 
 /**
- * 规整服务端地址：去掉末尾斜杠，并把本机回环的 `localhost` 换成 `127.0.0.1`。
- * 有些机器 `localhost` 先解析到 `::1`，而 Adelie 服务端只监听 IPv4，直连 `127.0.0.1` 不会踩到。
+ * 规整服务端地址：去掉首尾空白和末尾斜杠。注意**不能**把 `localhost` 改写成 `127.0.0.1`：
+ * Adelie 桌面端绑定本机回环时把 `localhost` 当作应用入口，把 `127.0.0.1` 当作预览隔离地址，
+ * 用 `127.0.0.1` 访问 `/api/*` 会一律返回 401「The API is not served on the preview host.」。
  */
 export function normalizeBaseUrl(url: string): string {
-  return url
-    .trim()
-    .replace(/\/+$/, "")
-    .replace(/^(https?:\/\/)localhost(?=[:/]|$)/i, (_m, scheme: string) => `${scheme}127.0.0.1`);
+  return url.trim().replace(/\/+$/, "");
 }
 
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;

@@ -21,9 +21,9 @@ Adelie 桌面端是单用户模式，**没有账号密码**：扩展在装着桌
 
 ## 安装
 
-构建好的包：`adelie-chat-0.1.5.vsix`（也放了一份在下载站的 `downloads/adelie-chat/` 下）。安装方式任选：
+构建好的包：`adelie-chat-0.1.6.vsix`（也放了一份在下载站的 `downloads/adelie-chat/` 下）。安装方式任选：
 
-- 命令行：`code --install-extension adelie-chat-0.1.5.vsix`
+- 命令行：`code --install-extension adelie-chat-0.1.6.vsix`
 - 或在 VS Code 扩展面板右上角「…」→「从 VSIX 安装…」。
 
 > 如果 VS Code 通过 Remote-SSH 连到 Adelie 所在主机，扩展运行在远端主机上，直接读那台主机的 `~/.adelie/data/api-token` 和 `server.lock` 自动连接。如果 VS Code 在另一台电脑上本地打开，而 Adelie 跑在别的机器上，请把服务端地址填成那台机器的 Adelie 地址，并用账号密码或粘贴对应数据根的 `api-token` 连接。
@@ -35,13 +35,13 @@ Adelie 桌面端是单用户模式，**没有账号密码**：扩展在装着桌
 3. 连不上时侧栏会出现连接页：
    - 点「免密连接桌面端」重新扫描本机数据根（桌面端要先启动）；
    - 或在「本机 API 令牌」里粘贴数据根下的 `api-token` 文本；
-   - 或用账号密码登录服务端（`http://127.0.0.1:4000` 是桌面端默认端口；`http://127.0.0.1:7777` 等按实际服务端地址填（填 `localhost` 也可以，扩展会自动换成 `127.0.0.1`））。
+   - 或用账号密码登录服务端（`http://localhost:4000` 是桌面端默认端口；`http://localhost:7777` 等按实际服务端地址填。本机桌面端请用 `localhost`，不要改成 `127.0.0.1`（桌面端把 `127.0.0.1` 当作预览隔离地址，接口会返回 401））。
    - 凭据保存在 VS Code 的 SecretStorage 里，密码不会保存。本机令牌在 Adelie 每次重启后会换新，扩展会从数据根自动重读，不用手动更新。
 4. 在设置（`settings.json`）里可调：
 
 | 设置 | 默认值 | 说明 |
 | --- | --- | --- |
-| `adelieChat.serverUrl` | `http://127.0.0.1:4000` | Adelie 服务端地址（自动发现按 `server.lock` 的端口连；这里是没找到锁或连接远程服务端时用的地址） |
+| `adelieChat.serverUrl` | `http://localhost:4000` | Adelie 服务端地址（自动发现按 `server.lock` 的端口连；这里是没找到锁或连接远程服务端时用的地址） |
 | `adelieChat.tokenFile` | 空 | 本机 Adelie 数据根 `api-token` 的路径；留空按上面的默认位置找 |
 | `adelieChat.inlineCompletion.enabled` | `true` | 是否启用内联补全 |
 | `adelieChat.inlineCompletion.auto` | `true` | 关闭后只在手动触发（`Alt+\`）时补全 |
@@ -67,8 +67,8 @@ POST /api/projects/:projectId/complete   { prompt, maxTokens? }
 ```bash
 npm install
 npm run compile          # TypeScript → dist/
-npm test                 # 24 条单测：SSE 解析、HTTP 客户端、本机令牌发现、会话视图模型、补全提示词
-npm run package          # 生成 adelie-chat-0.1.5.vsix
+npm test                 # 25 条单测：SSE 解析、HTTP 客户端、本机令牌发现、会话视图模型、补全提示词
+npm run package          # 生成 adelie-chat-0.1.6.vsix
 ```
 
 ## 已知边界
