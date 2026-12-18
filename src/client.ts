@@ -40,12 +40,49 @@ export interface SessionInfo {
   workspace?: string;
   title?: string;
   status?: string;
+  approvalMode?: string;
+  thinkingLevel?: string;
   createdAt?: string;
   lastActiveAt?: string;
   pendingApprovalCount?: number;
   source?: string;
   archived?: boolean;
   [key: string]: unknown;
+}
+
+export interface ModelPricing {
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+}
+
+export interface ModelInfo {
+  provider: string;
+  modelId: string;
+  displayName?: string;
+  isDefault?: boolean;
+  pricing?: ModelPricing;
+  discount?: number;
+  [key: string]: unknown;
+}
+
+export interface ModelsResponse {
+  defaultModel?: { provider: string; modelId: string };
+  models: ModelInfo[];
+}
+
+export interface ChatDefaults {
+  approvalMode?: string;
+  thinkingLevel?: string;
+  workspace?: string;
+  agentId?: string;
+  [key: string]: unknown;
+}
+
+export interface SessionPatch {
+  approvalMode?: string;
+  thinkingLevel?: string;
+  title?: string;
 }
 
 export interface OmniMessage {
@@ -342,14 +379,73 @@ export class AdelieClient {
     projectId: string,
     agentId: string,
     workspace?: string,
+    options: {
+      provider?: string;
+      modelId?: string;
+      approvalMode?: string;
+    } = {},
   ): Promise<SessionInfo> {
     const body: Record<string, unknown> = { client: "web" };
     if (workspace) body.workspace = workspace;
+    if (options.provider && options.modelId) {
+      body.provider = options.provider;
+      body.modelId = options.modelId;
+    }
+    if (options.approvalMode) body.approvalMode = options.approvalMode;
     const res = await this.request<{ session: SessionInfo }>(
       `/api/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(agentId)}/sessions`,
       { method: "POST", body },
     );
     return res.session;
+  }
+
+  async getSession(sessionId: string): Promise<SessionInfo> {
+    const res = await this.request<{ session: SessionInfo }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+    );
+    return res.session;
+  }
+
+  /** 更新会话的审批模式 / 思考等级 / 标题（服务端 `PATCH /api/sessions/:id`）。 */
+  async updateSession(sessionId: string, patch: SessionPatch): Promise<SessionInfo> {
+    const res = await this.request<{ session: SessionInfo }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+      { method: "PATCH", body: patch },
+    );
+    return res.session;
+  }
+
+  /**
+   * 会话中途换模型（服务端 `POST /api/sessions/:id/switch-model`）。需要先压缩时服务端
+   * 回 202，只带 sessionId，真正换完要再查一次会话。
+   */
+  async switchModel(
+    sessionId: string,
+    provider: string,
+    modelId: string,
+  ): Promise<{ session?: SessionInfo; sessionId?: string }> {
+    return this.request<{ session?: SessionInfo; sessionId?: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/switch-model`,
+      { method: "POST", body: { provider, modelId } },
+    );
+  }
+
+  /** 项目可用的模型列表与默认模型（服务端 `GET /api/projects/:p/models`）。 */
+  async listModels(projectId: string): Promise<ModelsResponse> {
+    const res = await this.request<Partial<ModelsResponse>>(
+      `/api/projects/${encodeURIComponent(projectId)}/models`,
+    );
+    return {
+      models: Array.isArray(res.models) ? res.models : [],
+      ...(res.defaultModel ? { defaultModel: res.defaultModel } : {}),
+    };
+  }
+
+  /** 新对话的默认审批模式 / 思考等级（服务端 `GET /api/projects/:p/chat-defaults`）。 */
+  async getChatDefaults(projectId: string): Promise<ChatDefaults> {
+    return this.request<ChatDefaults>(
+      `/api/projects/${encodeURIComponent(projectId)}/chat-defaults`,
+    );
   }
 
   async getMessages(sessionId: string): Promise<{ messages: OmniMessage[]; live?: { fragments?: OmniMessage[] } }> {

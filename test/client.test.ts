@@ -406,3 +406,54 @@ test("describeAdelieError shows the cause underlying a fetch failure", () => {
 after(() => {
   setTimeout(() => process.exit(0), 50).unref();
 });
+
+test("client exposes model picker, chat defaults, session patch and model switch routes", async () => {
+  const srv = await startServer((req, res) => {
+    const json = (code: number, body: unknown) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (req.url === "/api/projects/p1/models") {
+      return json(200, { defaultModel: { provider: "deepseek", modelId: "m1" }, models: [{ provider: "deepseek", modelId: "m1", pricing: { cacheRead: 0.07, cacheWrite: 0.27, output: 1.1 } }] });
+    }
+    if (req.url === "/api/projects/p1/chat-defaults") return json(200, { approvalMode: "allow-all", thinkingLevel: "medium" });
+    if (req.url === "/api/sessions/s1" && req.method === "PATCH") {
+      return json(200, { session: { sessionId: "s1", projectId: "p1", agentId: "a1", thinkingLevel: "high", approvalMode: "read-only" } });
+    }
+    if (req.url === "/api/sessions/s1") {
+      return json(200, { session: { sessionId: "s1", projectId: "p1", agentId: "a1", provider: "anthropic", modelId: "m2" } });
+    }
+    if (req.url === "/api/sessions/s1/switch-model" && req.method === "POST") {
+      return json(200, { session: { sessionId: "s1", projectId: "p1", agentId: "a1", provider: "anthropic", modelId: "m2" } });
+    }
+    if (req.url === "/api/projects/p1/agents/a1/sessions" && req.method === "POST") {
+      return json(201, { session: { sessionId: "s2", projectId: "p1", agentId: "a1" } });
+    }
+    json(404, { error: { code: "not_found", message: "no route" } });
+  });
+  try {
+    const client = new AdelieClient({ baseUrl: srv.baseUrl, token: "tok" });
+    const models = await client.listModels("p1");
+    assert.equal(models.models.length, 1);
+    assert.equal(models.defaultModel?.modelId, "m1");
+    assert.equal((await client.getChatDefaults("p1")).thinkingLevel, "medium");
+    assert.equal((await client.updateSession("s1", { thinkingLevel: "high" })).thinkingLevel, "high");
+    assert.equal((await client.getSession("s1")).modelId, "m2");
+    assert.equal((await client.switchModel("s1", "anthropic", "m2")).session?.provider, "anthropic");
+    await client.createSession("p1", "a1", "/work", { provider: "deepseek", modelId: "m1", approvalMode: "read-only" });
+    const create = srv.requests.find((r) => r.method === "POST" && r.url.endsWith("/agents/a1/sessions"))!;
+    assert.deepEqual(JSON.parse(create.body), {
+      client: "web",
+      workspace: "/work",
+      provider: "deepseek",
+      modelId: "m1",
+      approvalMode: "read-only",
+    });
+    const patch = srv.requests.find((r) => r.method === "PATCH" && r.url === "/api/sessions/s1")!;
+    assert.deepEqual(JSON.parse(patch.body), { thinkingLevel: "high" });
+    const sw = srv.requests.find((r) => r.url === "/api/sessions/s1/switch-model")!;
+    assert.deepEqual(JSON.parse(sw.body), { provider: "anthropic", modelId: "m2" });
+  } finally {
+    await srv.close();
+  }
+});

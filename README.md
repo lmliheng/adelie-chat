@@ -9,6 +9,9 @@ Adelie 桌面端是单用户模式，**没有账号密码**：扩展在装着桌
 - **侧栏对话**
   - 登录后同步服务端的项目、智能体和最近的会话（最多 100 条，按最近活动排序）。
   - 选择历史会话继续聊天，流式显示回复、思考过程（可折叠）、工具调用和待审批操作；审批卡片上可直接点「允许 / 拒绝」。
+  - 连续的工具调用合并成一个可展开的折叠组（显示「已执行 N 个工具步骤」和工具名摘要），不再每个调用占满屏幕。
+  - 每轮回复下方显示本轮 token 用量、缓存命中、输出 token、生成速度（tok/s）和按模型定价估算的费用。
+  - 输入框上方的「模型 / 思考 / 权限」下拉可以随时切换当前会话的模型、思考等级和审批模式；没有选中会话时这三个选择会带到下一个新建的会话。
   - 「＋ 新对话」在当前 VS Code 工作区新建 Adelie 会话（当前在服务端看不到该目录时自动退回临时工作区）。
   - 运行中可以「停止」；发送框支持 Enter 发送、Shift+Enter 换行，忙时消息会排队（`queueIfBusy`）。
 - **内联代码提示**
@@ -21,9 +24,9 @@ Adelie 桌面端是单用户模式，**没有账号密码**：扩展在装着桌
 
 ## 安装
 
-构建好的包：`adelie-chat-0.1.8.vsix`（也放了一份在下载站的 `downloads/adelie-chat/` 下）。安装方式任选：
+构建好的包：`adelie-chat-0.1.9.vsix`（也放了一份在下载站的 `downloads/adelie-chat/` 下）。安装方式任选：
 
-- 命令行：`code --install-extension adelie-chat-0.1.8.vsix`
+- 命令行：`code --install-extension adelie-chat-0.1.9.vsix`
 - 或在 VS Code 扩展面板右上角「…」→「从 VSIX 安装…」。
 
 > 如果 VS Code 通过 Remote-SSH 连到 Adelie 所在主机，扩展运行在远端主机上，直接读那台主机的 `~/.adelie/data/api-token` 和 `server.lock` 自动连接。如果 VS Code 在另一台电脑上本地打开，而 Adelie 跑在别的机器上，请把服务端地址填成那台机器的 Adelie 地址，并用账号密码或粘贴对应数据根的 `api-token` 连接。
@@ -68,7 +71,7 @@ POST /api/projects/:projectId/complete   { prompt, maxTokens? }
 npm install
 npm run compile          # TypeScript → dist/
 npm test                 # 26 条单测：SSE 解析、HTTP 客户端、本机令牌发现、会话视图模型、补全提示词
-npm run package          # 生成 adelie-chat-0.1.8.vsix
+npm run package          # 生成 adelie-chat-0.1.9.vsix
 ```
 
 ## 已知边界

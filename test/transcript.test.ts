@@ -136,3 +136,49 @@ test("server events: task_state, approvals, title and resync", () => {
   assert.equal(t.snapshot().title, "新标题");
   assert.equal(t.applyServerEvent({ type: "resync_required" }), "resync");
 });
+
+test("history produces a per-round stats item with tokens, cost inputs and generation speed", () => {
+  const t = new Transcript();
+  t.applyHistory([
+    msg("model_msg", { type: "text", role: "user", text: "看看" }, { timestamp: "2026-12-18T12:00:00.000Z" }),
+    msg("event_msg", { type: "request_begin", endpoint: { model: "deepseek-flash" } }, { timestamp: "2026-12-18T12:00:01.000Z" }),
+    msg("model_msg", { type: "text", role: "assistant", text: "好" }, { timestamp: "2026-12-18T12:00:01.500Z" }),
+    msg(
+      "event_msg",
+      { type: "token_usage", session: { cache_read: 100, cache_write: 50, output: 40, total: 190 }, request: { cache_read: 100, cache_write: 50, output: 40, total: 190 } },
+      { timestamp: "2026-12-18T12:00:02.000Z" },
+    ),
+    msg("event_msg", { type: "request_end", status: "completed" }, { timestamp: "2026-12-18T12:00:03.000Z" }),
+    msg("model_msg", { type: "text", role: "user", text: "再来" }, { timestamp: "2026-12-18T12:00:04.000Z" }),
+  ]);
+  const items = t.snapshot().items;
+  assert.deepEqual(items.map((i) => i.kind), ["user", "assistant", "stats", "user"]);
+  const stats = items[2]!.stats!;
+  assert.equal(stats.tokens, 190);
+  assert.equal(stats.cacheRead, 100);
+  assert.equal(stats.cacheWrite, 50);
+  assert.equal(stats.output, 40);
+  assert.equal(stats.tps, 20);
+  assert.equal(stats.model, "deepseek-flash");
+});
+
+test("live task_state idle settles round stats, compaction usage is excluded", () => {
+  const t = new Transcript();
+  t.applyServerEvent({ type: "task_state", state: "running" });
+  t.applyMessage(msg("model_msg", { type: "partial_text", role: "assistant", event_type: "start", text: "" }, { timestamp: "2026-12-18T12:00:00.000Z" }));
+  t.applyMessage(msg("model_msg", { type: "partial_text", role: "assistant", event_type: "delta", text: "hi" }, { timestamp: "2026-12-18T12:00:00.100Z" }));
+  t.applyMessage(msg("event_msg", { type: "request_begin", endpoint: { model: "m1" } }, { timestamp: "2026-12-18T12:00:00.000Z" }));
+  t.applyMessage(msg("event_msg", { type: "token_usage", session: {}, request: { cache_read: 10, cache_write: 5, output: 30, total: 45 } }, { timestamp: "2026-12-18T12:00:01.500Z" }));
+  t.applyMessage(msg("event_msg", { type: "request_end", status: "completed" }, { timestamp: "2026-12-18T12:00:02.000Z" }));
+  // 压缩期间的请求与用量不计入本轮
+  t.applyMessage(msg("event_msg", { type: "compaction_begin", reason: "auto", mode: "summarize", context: 45, turns: 1 }, { timestamp: "2026-12-18T12:00:02.100Z" }));
+  t.applyMessage(msg("event_msg", { type: "request_begin", endpoint: { model: "m1" } }, { timestamp: "2026-12-18T12:00:02.200Z" }));
+  t.applyMessage(msg("event_msg", { type: "token_usage", session: {}, request: { cache_read: 999, cache_write: 999, output: 999, total: 2997 } }, { timestamp: "2026-12-18T12:00:02.500Z" }));
+  t.applyMessage(msg("event_msg", { type: "request_end", status: "completed" }, { timestamp: "2026-12-18T12:00:02.700Z" }));
+  t.applyMessage(msg("event_msg", { type: "compaction_end", reason: "auto", mode: "summarize", status: "completed" }, { timestamp: "2026-12-18T12:00:02.800Z" }));
+  t.applyServerEvent({ type: "task_state", state: "idle" });
+  const items = t.snapshot().items;
+  assert.deepEqual(items.map((i) => i.kind), ["assistant", "stats"]);
+  assert.equal(items[1]!.stats!.tokens, 45);
+  assert.equal(items[1]!.stats!.tps, 15);
+});

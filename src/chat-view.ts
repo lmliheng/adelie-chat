@@ -17,6 +17,8 @@ import { discoverLocalTokens, tokenFileCandidates } from "./local-auth";
 import type {
   AdelieUser,
   AgentSummary,
+  ChatDefaults,
+  ModelInfo,
   OmniMessage,
   ProjectSummary,
   ServerEvent,
@@ -46,11 +48,28 @@ interface ViewState {
     sessionId: string;
     title?: string;
     status?: string;
+    provider?: string;
+    modelId?: string;
+    approvalMode?: string;
+    thinkingLevel?: string;
     lastActiveAt?: string;
   }>;
   selectedProjectId: string;
   selectedAgentId: string;
   selectedSessionId: string;
+  models: Array<{
+    provider: string;
+    modelId: string;
+    displayName?: string;
+    isDefault?: boolean;
+    pricing?: { cacheRead: number; cacheWrite: number; output: number };
+    discount?: number;
+  }>;
+  defaultModel?: { provider: string; modelId: string };
+  chatDefaults: { approvalMode?: string; thinkingLevel?: string };
+  pendingModel?: { provider: string; modelId: string };
+  pendingThinking: string;
+  pendingApproval: string;
   transcript: ReturnType<Transcript["snapshot"]>;
 }
 
@@ -68,6 +87,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private selectedProjectId = "";
   private selectedAgentId = "";
   private selectedSessionId = "";
+  private models: ModelInfo[] = [];
+  private defaultModel: { provider: string; modelId: string } | undefined;
+  private chatDefaults: ChatDefaults = {};
+  private pendingModel: { provider: string; modelId: string } | undefined;
+  private pendingThinking = "";
+  private pendingApproval = "";
   private transcript = new Transcript();
   private streamAbort: AbortController | null = null;
   private streamGen = 0;
@@ -232,6 +257,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.selectedProjectId = "";
       this.selectedAgentId = "";
       this.selectedSessionId = "";
+      this.models = [];
+      this.defaultModel = undefined;
+      this.chatDefaults = {};
+      this.pendingModel = undefined;
+      this.pendingThinking = "";
+      this.pendingApproval = "";
     }
     this.transcript.reset();
     this.loadedOnce = false;
@@ -438,6 +469,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case "approve":
         await this.approve(String(msg.toolCallId ?? ""), msg.decision === "allow" ? "allow" : "deny");
         return;
+      case "selectModel":
+        await this.selectModel(String(msg.provider ?? ""), String(msg.modelId ?? ""));
+        return;
+      case "selectThinking":
+        await this.selectThinking(String(msg.thinkingLevel ?? ""));
+        return;
+      case "selectApproval":
+        await this.selectApproval(String(msg.approvalMode ?? ""));
+        return;
       case "copy":
         if (typeof msg.text === "string") await vscode.env.clipboard.writeText(msg.text);
         return;
@@ -484,7 +524,133 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.selectedProjectId = this.projects[0]?.projectId ?? "";
       }
       await this.context.globalState.update(STATE_PROJECT, this.selectedProjectId);
+      await this.loadProjectOptions();
       await this.loadAgents();
+    } catch (err) {
+      await this.handleError(err);
+    }
+  }
+
+  /** 项目的模型列表与默认对话设置（新对话用）；接口失败不挡主要流程。 */
+  private async loadProjectOptions(): Promise<void> {
+    if (!this.client || !this.selectedProjectId) {
+      this.models = [];
+      this.defaultModel = undefined;
+      this.chatDefaults = {};
+      return;
+    }
+    try {
+      const res = await this.client.listModels(this.selectedProjectId);
+      this.models = res.models;
+      this.defaultModel = res.defaultModel;
+    } catch {
+      this.models = [];
+      this.defaultModel = undefined;
+    }
+    try {
+      this.chatDefaults = await this.client.getChatDefaults(this.selectedProjectId);
+    } catch {
+      this.chatDefaults = {};
+    }
+  }
+
+  private applySessionPatch(info: SessionInfo): void {
+    const row = this.sessions.find((s) => s.sessionId === info.sessionId);
+    if (!row) return;
+    if (info.provider) row.provider = info.provider;
+    if (info.modelId) row.modelId = info.modelId;
+    if (info.approvalMode) row.approvalMode = info.approvalMode;
+    if (info.thinkingLevel !== undefined) row.thinkingLevel = info.thinkingLevel;
+    if (info.title !== undefined) row.title = info.title;
+    if (info.status !== undefined) row.status = info.status;
+  }
+
+  private async selectModel(provider: string, modelId: string): Promise<void> {
+    if (!provider || !modelId) return;
+    if (!this.selectedSessionId) {
+      this.pendingModel = { provider, modelId };
+      this.schedulePost(true);
+      return;
+    }
+    const client = this.client;
+    if (!client) return;
+    const sessionId = this.selectedSessionId;
+    const row = this.sessions.find((s) => s.sessionId === sessionId);
+    if (row && row.provider === provider && row.modelId === modelId) return;
+    try {
+      const res = await client.switchModel(sessionId, provider, modelId);
+      if (res.session) {
+        this.applySessionPatch(res.session);
+      } else {
+        if (row) row.status = "compacting";
+        void this.watchModelSwitch(client, sessionId, provider, modelId);
+      }
+      this.error = "";
+      this.schedulePost(true);
+    } catch (err) {
+      if (err instanceof AdelieHttpError && err.code === "same_model") {
+        this.schedulePost(true);
+        return;
+      }
+      await this.handleError(err);
+    }
+  }
+
+  /** 换模型需要先压缩时服务端回 202：轮询会话详情，直到模型真的换过去。 */
+  private async watchModelSwitch(
+    client: AdelieClient,
+    sessionId: string,
+    provider: string,
+    modelId: string,
+  ): Promise<void> {
+    for (let i = 0; i < 45; i++) {
+      await sleep(1000);
+      if (this.client !== client) return;
+      try {
+        const info = await client.getSession(sessionId);
+        this.applySessionPatch(info);
+        this.schedulePost(true);
+        if (info.provider === provider && info.modelId === modelId) return;
+        if (info.status === "idle" || info.status === undefined) {
+          // 压缩已结束但模型没换成功（例如被拒绝），停止轮询。
+          if (i > 2) return;
+        }
+      } catch {
+        return;
+      }
+    }
+  }
+
+  private async selectThinking(thinkingLevel: string): Promise<void> {
+    if (!this.selectedSessionId) {
+      this.pendingThinking = thinkingLevel;
+      this.schedulePost(true);
+      return;
+    }
+    if (!thinkingLevel || !this.client) return;
+    try {
+      const info = await this.client.updateSession(this.selectedSessionId, { thinkingLevel });
+      this.applySessionPatch(info);
+      this.error = "";
+      this.schedulePost(true);
+    } catch (err) {
+      await this.handleError(err);
+    }
+  }
+
+  private async selectApproval(approvalMode: string): Promise<void> {
+    if (!approvalMode) return;
+    if (!this.selectedSessionId) {
+      this.pendingApproval = approvalMode;
+      this.schedulePost(true);
+      return;
+    }
+    if (!this.client) return;
+    try {
+      const info = await this.client.updateSession(this.selectedSessionId, { approvalMode });
+      this.applySessionPatch(info);
+      this.error = "";
+      this.schedulePost(true);
     } catch (err) {
       await this.handleError(err);
     }
@@ -551,9 +717,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.selectedProjectId = projectId;
     this.selectedAgentId = "";
     this.selectedSessionId = "";
+    this.pendingModel = undefined;
+    this.pendingThinking = "";
+    this.pendingApproval = "";
     this.closeStream();
     this.transcript.reset();
     await this.context.globalState.update(STATE_PROJECT, projectId);
+    await this.loadProjectOptions();
     await this.loadAgents();
     this.schedulePost(true);
   }
@@ -583,7 +753,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async newSession(): Promise<boolean> {
-    if (!this.client) return false;
+    const client = this.client;
+    if (!client) return false;
     if (!this.selectedProjectId || !this.selectedAgentId) {
       this.setError("请先选择项目和智能体。");
       this.schedulePost(true);
@@ -591,24 +762,45 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     try {
       const workspace = this.currentWorkspacePath();
+      const options: { provider?: string; modelId?: string; approvalMode?: string } = {};
+      if (this.pendingModel) {
+        options.provider = this.pendingModel.provider;
+        options.modelId = this.pendingModel.modelId;
+      }
+      const approvalMode = this.pendingApproval || this.chatDefaults.approvalMode;
+      if (approvalMode) options.approvalMode = approvalMode;
+      const thinkingChoice = this.pendingThinking;
       let session: SessionInfo;
       try {
-        session = await this.client.createSession(
+        session = await client.createSession(
           this.selectedProjectId,
           this.selectedAgentId,
           workspace,
+          options,
         );
       } catch (err) {
         // 服务端看不到这个工作区目录（扩展与 Adelie 不在同一台机器）时退回临时工作区。
         if (workspace && err instanceof AdelieHttpError && err.status === 400) {
-          session = await this.client.createSession(
+          session = await client.createSession(
             this.selectedProjectId,
             this.selectedAgentId,
+            undefined,
+            options,
           );
         } else {
           throw err;
         }
       }
+      if (thinkingChoice) {
+        try {
+          session = await client.updateSession(session.sessionId, { thinkingLevel: thinkingChoice });
+        } catch (err) {
+          this.logError("thinking", err);
+        }
+      }
+      this.pendingModel = undefined;
+      this.pendingThinking = "";
+      this.pendingApproval = "";
       this.sessions = [session, ...this.sessions.filter((s) => s.sessionId !== session.sessionId)];
       this.selectedSessionId = session.sessionId;
       this.error = "";
@@ -853,6 +1045,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!agents.some((a) => a.agentId === this.selectedAgentId)) {
         this.selectedAgentId = agents[0]?.agentId ?? "";
       }
+      await this.loadProjectOptions();
       await this.loadSessions();
       if (this.selectedSessionId && this.streamSessionId === this.selectedSessionId) {
         // 手动刷新时顺便拉一次历史（流保持不动）
@@ -888,11 +1081,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         sessionId: s.sessionId,
         ...(s.title ? { title: s.title } : {}),
         ...(s.status ? { status: s.status } : {}),
+        ...(s.provider ? { provider: s.provider } : {}),
+        ...(s.modelId ? { modelId: s.modelId } : {}),
+        ...(s.approvalMode ? { approvalMode: s.approvalMode } : {}),
+        ...(s.thinkingLevel ? { thinkingLevel: s.thinkingLevel } : {}),
         ...(s.lastActiveAt ? { lastActiveAt: s.lastActiveAt } : {}),
       })),
       selectedProjectId: this.selectedProjectId,
       selectedAgentId: this.selectedAgentId,
       selectedSessionId: this.selectedSessionId,
+      models: this.models.map((m) => ({
+        provider: m.provider,
+        modelId: m.modelId,
+        ...(m.displayName ? { displayName: m.displayName } : {}),
+        ...(m.isDefault ? { isDefault: true } : {}),
+        ...(m.pricing ? { pricing: m.pricing } : {}),
+        ...(m.discount !== undefined ? { discount: m.discount } : {}),
+      })),
+      ...(this.defaultModel ? { defaultModel: this.defaultModel } : {}),
+      chatDefaults: {
+        ...(this.chatDefaults.approvalMode ? { approvalMode: this.chatDefaults.approvalMode } : {}),
+        ...(this.chatDefaults.thinkingLevel ? { thinkingLevel: this.chatDefaults.thinkingLevel } : {}),
+      },
+      ...(this.pendingModel ? { pendingModel: this.pendingModel } : {}),
+      pendingThinking: this.pendingThinking,
+      pendingApproval: this.pendingApproval,
       transcript: this.transcript.snapshot(),
     };
   }
@@ -1050,6 +1263,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   --surface: rgba(128,128,128,.08);
   --surface-hover: rgba(128,128,128,.16);
   --focus: var(--vscode-focusBorder);
+  --menu-bg: var(--vscode-menu-background, var(--vscode-dropdown-background, var(--vscode-input-background, #252526)));
+  --menu-fg: var(--vscode-menu-foreground, var(--vscode-dropdown-foreground, var(--vscode-foreground, #cccccc)));
+  --menu-sel-bg: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground, rgba(0,122,204,.38)));
+  --menu-sel-fg: var(--vscode-menu-selectionForeground, var(--vscode-list-activeSelectionForeground, inherit));
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); height: 100%; }
@@ -1085,13 +1302,59 @@ button.soft-btn {
   padding: 2px 8px; min-height: 26px; font-size: 12px;
 }
 button.soft-btn:hover { background: var(--surface-hover); border-color: var(--vscode-focusBorder); }
-input, select, textarea {
+input, textarea {
   background: var(--input-bg); color: var(--input-fg);
   border: 1px solid var(--vscode-input-border, var(--border)); border-radius: 5px;
   padding: 4px 7px; font: inherit; width: 100%;
 }
-select { padding-right: 4px; }
-input:focus, select:focus, textarea:focus { outline: 1px solid var(--focus); outline-offset: -1px; }
+input:focus, textarea:focus { outline: 1px solid var(--focus); outline-offset: -1px; }
+/* 自定义下拉：替换原生 select（选项面板跟主题走不再闪白、展开带延迟过渡、窄栏里文字与箭头不会叠） */
+.picker { position: relative; min-width: 0; flex: 1 1 auto; }
+.picker-btn {
+  display: flex; align-items: center; gap: 5px; width: 100%; min-height: 26px;
+  margin: 0; padding: 4px 6px 4px 8px; cursor: pointer; text-align: left;
+  background: var(--input-bg); color: var(--input-fg);
+  border: 1px solid var(--vscode-input-border, var(--border)); border-radius: 5px;
+  font: inherit; font-size: 12px; line-height: 1.35;
+  transition: border-color .12s ease, background .12s ease;
+}
+.picker-btn:hover { border-color: var(--vscode-focusBorder, var(--border)); }
+.picker.open .picker-btn { border-color: var(--focus); }
+.picker-tag { flex: 0 0 auto; font-size: 10px; color: var(--muted); letter-spacing: .02em; }
+.picker-tag.hidden { display: none; }
+.picker-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-caret { flex: 0 0 auto; width: 12px; height: 12px; color: var(--muted); transition: transform .16s ease; }
+.picker.open .picker-caret { transform: rotate(180deg); }
+.picker-menu {
+  position: absolute; z-index: 60; left: 0; right: 0; top: calc(100% + 4px);
+  min-width: 150px; max-height: 260px; overflow-y: auto; padding: 4px;
+  background: var(--menu-bg); color: var(--menu-fg);
+  border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(0,0,0,.38), 0 2px 6px rgba(0,0,0,.24);
+  opacity: 0; visibility: hidden; transform: translateY(-5px) scale(.97); transform-origin: top center;
+  transition: opacity .12s ease 0s, transform .14s ease 0s, visibility 0s linear .14s;
+}
+.picker.open .picker-menu {
+  opacity: 1; visibility: visible; transform: none;
+  transition-delay: .07s, .07s, 0s;
+}
+.picker.drop-up .picker-menu {
+  top: auto; bottom: calc(100% + 4px); transform-origin: bottom center;
+  transform: translateY(5px) scale(.97);
+}
+.picker.drop-up.open .picker-menu { transform: none; }
+.picker-opt {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; margin: 0; padding: 5px 8px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--menu-fg); font: inherit; font-size: 12px; line-height: 1.4;
+  text-align: left; cursor: pointer; min-height: 24px;
+}
+.picker-opt:hover, .picker-opt.active { background: var(--menu-sel-bg); color: var(--menu-sel-fg); }
+.picker-opt.selected { font-weight: 600; }
+.picker-opt:disabled { opacity: .6; cursor: default; }
+.picker-opt-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-opt-check { flex: 0 0 auto; font-size: 11px; visibility: hidden; }
+.picker-opt.selected .picker-opt-check { visibility: visible; }
 #login-view { padding: 20px 16px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
 #login-view h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: .2px; }
 #login-view label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
@@ -1122,7 +1385,8 @@ input:focus, select:focus, textarea:focus { outline: 1px solid var(--focus); out
 .field-row { display: flex; gap: 7px; align-items: flex-end; min-width: 0; }
 .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; font-size: 11px; color: var(--muted); }
 .field > span { padding-left: 1px; letter-spacing: .02em; }
-.field select { font-size: 12px; min-height: 26px; }
+.field .picker { width: 100%; }
+.field .picker-btn { font-size: 12px; min-height: 26px; }
 .session-field { flex: 1; }
 .error { color: var(--danger); padding: 6px 12px; font-size: 12px; white-space: pre-wrap; }
 #error-bar { flex: 0 0 auto; border-bottom: 1px solid var(--hairline); }
@@ -1155,6 +1419,29 @@ input:focus, select:focus, textarea:focus { outline: 1px solid var(--focus); out
 .tool-name { white-space: nowrap; font-weight: 500; }
 .tool-args { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--vscode-editor-font-family, monospace); opacity: .85; flex: 1; min-width: 0; }
 .tool.done .tool-name { opacity: .75; }
+.tools-group {
+  border: 1px solid var(--hairline); border-radius: 7px; background: var(--surface);
+  font-size: 11px; color: var(--muted); min-width: 0; overflow: hidden;
+}
+.tools-group > summary {
+  list-style: none; cursor: pointer; user-select: none; display: flex; align-items: center;
+  gap: 5px; padding: 4px 8px; min-height: 24px;
+}
+.tools-group > summary::-webkit-details-marker { display: none; }
+.tools-group > summary:hover { background: var(--surface-hover); }
+.tools-group .tg-chevron { flex: 0 0 auto; transition: transform .15s ease; opacity: .75; }
+.tools-group[open] .tg-chevron { transform: rotate(90deg); }
+.tools-group .tg-title { flex: 0 0 auto; color: var(--fg); font-weight: 500; }
+.tools-group .tg-names { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+.tools-group .tg-body { border-top: 1px solid var(--hairline); padding: 3px 6px 4px; display: flex; flex-direction: column; gap: 1px; }
+.tools-group .tool { padding: 2px; }
+.stats-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px;
+  font-size: 11px; color: var(--muted); line-height: 1.5; padding: 0 2px; min-width: 0;
+}
+.stats-row .stat { white-space: nowrap; }
+.stats-row .stat b { color: var(--fg); font-weight: 500; }
+.stats-row .stat-sep { opacity: .45; }
 .codeblock { border: 1px solid var(--hairline); border-radius: 6px; margin: 6px 0; overflow: hidden; background: var(--code-bg); }
 .codehead { display: flex; justify-content: space-between; align-items: center; padding: 2px 8px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--hairline); }
 .codehead button { padding: 0 6px; font-size: 11px; min-height: 20px; background: transparent; }
@@ -1171,6 +1458,14 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
 .approval-args { margin: 0 0 7px; font-size: 11px; white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow: auto; font-family: var(--vscode-editor-font-family, monospace); }
 .approval-actions { display: flex; gap: 6px; }
 #composer { flex: 0 0 auto; background: var(--bg); border-top: 1px solid var(--hairline); padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 7px; }
+.composer-tools { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; align-items: stretch; }
+.composer-tools .picker { min-width: 84px; }
+.composer-tools .model-picker { flex: 2 1 120px; }
+.composer-tools .thinking-picker { flex: 1 1 84px; }
+.composer-tools .approval-picker { flex: 1.15 1 84px; }
+.composer-tools .picker-btn { min-height: 24px; padding: 3px 5px 3px 7px; font-size: 11px; border-radius: 6px; }
+.composer-tools .picker-caret { width: 11px; height: 11px; }
+.composer-tools .picker-menu { min-width: 170px; }
 #input { resize: vertical; min-height: 64px; max-height: 200px; padding: 8px 10px; border-radius: 8px; line-height: 1.5; }
 .composer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .composer-actions #status { margin-right: auto; font-size: 11px; }
@@ -1208,11 +1503,11 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
   </div>
   <div class="selectors">
     <div class="field-row">
-      <label class="field"><span>项目</span><select id="project-select"></select></label>
-      <label class="field"><span>智能体</span><select id="agent-select"></select></label>
+      <div class="field"><span>项目</span><div class="picker" id="project-picker"></div></div>
+      <div class="field"><span>智能体</span><div class="picker" id="agent-picker"></div></div>
     </div>
     <div class="field-row">
-      <label class="field session-field"><span>会话</span><select id="session-select" title="与 Adelie 桌面版共享的会话"></select></label>
+      <div class="field session-field"><span>会话</span><div class="picker" id="session-picker"></div></div>
       <button id="new-session-btn" class="soft-btn" title="在当前 VS Code 工作区新建对话">
         <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         <span>新对话</span>
@@ -1222,6 +1517,11 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
   <div id="error-bar" class="error hidden"></div>
   <div id="chat"></div>
   <div id="composer">
+    <div class="composer-tools">
+      <div class="picker model-picker" id="model-picker"></div>
+      <div class="picker thinking-picker" id="thinking-picker" data-tag="思考"></div>
+      <div class="picker approval-picker" id="approval-picker" data-tag="权限"></div>
+    </div>
     <textarea id="input" rows="3" placeholder="发送消息给 Adelie…（Enter 发送，Shift+Enter 换行）"></textarea>
     <div class="composer-actions">
       <span id="status" class="muted"></span>
@@ -1282,14 +1582,140 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
     return "<p>" + renderInline(s).replace(/\\n/g, "<br>") + "</p>";
   }
 
-  function fillSelect(select, options, value) {
-    const sig = JSON.stringify([options, value]);
-    if (select.dataset.sig === sig) return;
-    select.dataset.sig = sig;
-    select.innerHTML = options.map((o) =>
-      '<option value="' + esc(o.value) + '"' + (o.value === value ? " selected" : "") + ">" + esc(o.label) + "</option>"
-    ).join("");
-    select.value = value || "";
+  /* —— 自定义下拉（原生 select 选项面板会闪白、窄栏字压箭头） —— */
+  const pickers = {};
+  function setupPicker(id, onChange) {
+    const el = $(id);
+    el.innerHTML =
+      '<button type="button" class="picker-btn" aria-haspopup="listbox" aria-expanded="false">' +
+        '<span class="picker-tag hidden"></span>' +
+        '<span class="picker-label"></span>' +
+        '<svg class="picker-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>' +
+      '</button><div class="picker-menu" role="listbox"></div>';
+    const p = {
+      el: el, btn: el.querySelector(".picker-btn"), tag: el.querySelector(".picker-tag"),
+      label: el.querySelector(".picker-label"), menu: el.querySelector(".picker-menu"),
+      sig: "", onChange: onChange,
+    };
+    if (el.dataset.tag) { p.tag.textContent = el.dataset.tag; p.tag.classList.remove("hidden"); }
+    p.btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (el.classList.contains("open")) closePicker(p); else openPicker(p);
+    });
+    p.btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); openPicker(p); }
+    });
+    p.menu.addEventListener("click", (e) => {
+      const opt = e.target.closest ? e.target.closest(".picker-opt") : null;
+      if (!opt || opt.disabled) return;
+      e.stopPropagation();
+      const value = opt.getAttribute("data-value");
+      closePicker(p);
+      p.onChange(value);
+    });
+    p.menu.addEventListener("keydown", (e) => {
+      const opts = Array.prototype.slice.call(p.menu.querySelectorAll(".picker-opt:not(:disabled)"));
+      let idx = opts.findIndex((o) => o.classList.contains("active"));
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        idx = e.key === "ArrowDown" ? Math.min(opts.length - 1, idx + 1) : Math.max(0, idx - 1);
+        for (const o of opts) o.classList.remove("active");
+        if (opts[idx]) { opts[idx].classList.add("active"); opts[idx].scrollIntoView({ block: "nearest" }); }
+      } else if (e.key === "Enter" && idx >= 0) {
+        e.preventDefault();
+        opts[idx].click();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closePicker(p);
+        p.btn.focus();
+      }
+    });
+    el._picker = p;
+    pickers[id] = p;
+    return p;
+  }
+  function closePicker(p) {
+    if (!p) return;
+    p.el.classList.remove("open");
+    p.btn.setAttribute("aria-expanded", "false");
+    const active = p.menu.querySelector(".picker-opt.active");
+    if (active) active.classList.remove("active");
+  }
+  function closeAllPickers(exceptId) {
+    for (const id in pickers) if (id !== exceptId) closePicker(pickers[id]);
+  }
+  function positionPickerMenu(p) {
+    const rect = p.btn.getBoundingClientRect();
+    if (!rect.width) return;
+    const wanted = Math.min(p.menu.scrollHeight + 12, 272);
+    const below = window.innerHeight - rect.bottom;
+    p.el.classList.toggle("drop-up", below < wanted + 16 && rect.top > wanted + 16);
+  }
+  function openPicker(p) {
+    if (!p || p.btn.disabled) return;
+    closeAllPickers(null);
+    positionPickerMenu(p);
+    p.el.classList.add("open");
+    p.btn.setAttribute("aria-expanded", "true");
+    const sel = p.menu.querySelector(".picker-opt.selected") || p.menu.querySelector(".picker-opt");
+    if (sel) sel.scrollIntoView({ block: "nearest" });
+  }
+  function setPicker(id, options, value) {
+    const p = pickers[id];
+    if (!p) return;
+    const v = value == null ? "" : String(value);
+    const sig = JSON.stringify([options, v]);
+    if (p.sig === sig) return;
+    p.sig = sig;
+    const cur = options.find((o) => String(o.value) === v);
+    p.label.textContent = cur ? cur.label : "—";
+    p.btn.title = cur ? (cur.title || cur.label) : "";
+    p.btn.disabled = options.length === 0;
+    p.menu.innerHTML = options.map((o) => {
+      const ov = String(o.value);
+      const sel = ov === v;
+      return '<button type="button" class="picker-opt' + (sel ? " selected" : "") + '" role="option" aria-selected="' + (sel ? "true" : "false") + '" data-value="' + esc(ov) + '"' + (o.title ? ' title="' + esc(o.title) + '"' : "") + (o.disabled ? " disabled" : "") + '>' +
+        '<span class="picker-opt-label">' + esc(o.label) + '</span><span class="picker-opt-check">✓</span></button>';
+    }).join("");
+    if (p.el.classList.contains("open")) positionPickerMenu(p);
+  }
+  function pickerValue(id, value) {
+    if (id === "project-picker") return post({ type: "selectProject", projectId: value });
+    if (id === "agent-picker") return post({ type: "selectAgent", agentId: value });
+    if (id === "session-picker") return post({ type: "selectSession", sessionId: value });
+    if (id === "thinking-picker") return post({ type: "selectThinking", thinkingLevel: value });
+    if (id === "approval-picker") return post({ type: "selectApproval", approvalMode: value });
+    if (id === "model-picker") {
+      try {
+        const ref = JSON.parse(value);
+        if (Array.isArray(ref) && ref.length === 2 && ref[0] && ref[1]) {
+          post({ type: "selectModel", provider: ref[0], modelId: ref[1] });
+        } else if (ref && ref.provider && ref.modelId) {
+          post({ type: "selectModel", provider: ref.provider, modelId: ref.modelId });
+        }
+      } catch (e) {}
+    }
+  }
+  ["project-picker", "agent-picker", "session-picker", "model-picker", "thinking-picker", "approval-picker"].forEach((id) => {
+    setupPicker(id, (value) => pickerValue(id, value));
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target || !e.target.closest || !e.target.closest(".picker")) closeAllPickers(null);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeAllPickers(null);
+  });
+
+  const THINKING_NAMES = { none: "无", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" };
+  const THINKING_TIERS = ["low", "medium", "high", "xhigh", "max"];
+  const APPROVAL_NAMES = { "allow-all": "全部放行", "read-only": "放行只读", "always-ask": "总是询问", "deny-all": "全部拒绝" };
+  const APPROVAL_ORDER = ["allow-all", "read-only", "always-ask", "deny-all"];
+
+  function modelRefValue(provider, modelId) {
+    return JSON.stringify([provider, modelId]);
+  }
+  function modelLabel(m) {
+    return (m.displayName || m.modelId || "模型");
   }
 
   let chatEntries = [];
@@ -1298,11 +1724,78 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
   let chatEmptyKey = "";
   let chatApprovalsEl = null;
   let chatApprovalsHtml = "";
+  const toolGroupOpen = {};
 
   function createNode(html) {
     const tpl = document.createElement("template");
     tpl.innerHTML = html;
     return tpl.content.firstElementChild;
+  }
+
+  function fmtTokens(n) {
+    const v = Number(n) || 0;
+    if (v <= 0) return "0";
+    if (v >= 1e6) return (v / 1e6).toFixed(v >= 1e7 ? 1 : 2) + "M";
+    if (v >= 1000) return (v / 1000).toFixed(v >= 1e5 ? 0 : 1) + "k";
+    return String(Math.round(v));
+  }
+  function fmtTps(v) {
+    return (v >= 100 ? String(Math.round(v)) : v.toFixed(1)) + " tok/s";
+  }
+  function fmtUsd(v) {
+    if (v >= 1) return "$" + v.toFixed(2);
+    if (v >= 0.01) return "$" + v.toFixed(3);
+    if (v >= 0.0001) return "$" + v.toFixed(4);
+    return "<$0.0001";
+  }
+  function modelForStats(name) {
+    if (!name || !state) return null;
+    const list = state.models || [];
+    return list.find((m) => m && m.modelId === name) || null;
+  }
+  function statsRowHtml(it) {
+    const s = it.stats || {};
+    const parts = [];
+    parts.push('<span class="stat">本轮 <b>' + fmtTokens(s.tokens) + '</b> tokens</span>');
+    if (s.cacheRead) parts.push('<span class="stat">缓存命中 ' + fmtTokens(s.cacheRead) + '</span>');
+    if (s.output) parts.push('<span class="stat">输出 ' + fmtTokens(s.output) + '</span>');
+    if (s.tps != null && s.tps > 0) parts.push('<span class="stat">' + fmtTps(s.tps) + '</span>');
+    const m = modelForStats(s.model);
+    if (m && m.pricing && (s.cacheRead || s.cacheWrite || s.output)) {
+      const raw = ((Number(s.cacheRead) || 0) * m.pricing.cacheRead +
+        (Number(s.cacheWrite) || 0) * m.pricing.cacheWrite +
+        (Number(s.output) || 0) * m.pricing.output) / 1e6;
+      const cost = raw * (1 - (Number(m.discount) || 0));
+      parts.push('<span class="stat">约 <b>' + fmtUsd(cost) + '</b></span>');
+    }
+    return '<div class="stats-row">' + parts.join('<span class="stat-sep">·</span>') + "</div>";
+  }
+  function toolRowHtml(it) {
+    return '<div class="tool' + (it.done ? " done" : "") + '"><span class="tool-name">' +
+      (it.done ? "✓" : "⚙") + " " + esc(it.name || "tool") + '</span><span class="tool-args">' +
+      esc(it.text || "") + "</span></div>";
+  }
+  function toolSummaryText(items) {
+    const order = [];
+    const counts = {};
+    for (const it of items) {
+      const name = it.name || "tool";
+      if (!(name in counts)) { counts[name] = 0; order.push(name); }
+      counts[name] += 1;
+    }
+    const shown = order.slice(0, 4).map((n) => n + (counts[n] > 1 ? " ×" + counts[n] : ""));
+    return shown.join("、") + (order.length > 4 ? " 等" : "");
+  }
+  function toolsGroupHtml(items, open) {
+    const running = items.some((i) => !i.done);
+    const title = running
+      ? '<span class="blink">⚙</span> 执行中 · ' + items.length + ' 个工具步骤'
+      : "✓ 已执行 " + items.length + " 个工具步骤";
+    return '<details class="tools-group"' + (open ? " open" : "") + '><summary>' +
+      '<svg class="tg-chevron" viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>' +
+      '<span class="tg-title">' + title + '</span>' +
+      '<span class="tg-names">' + esc(toolSummaryText(items)) + '</span></summary>' +
+      '<div class="tg-body">' + items.map(toolRowHtml).join("") + "</div></details>";
   }
 
   function itemHtml(it) {
@@ -1317,11 +1810,8 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
       return '<details class="msg thinking"' + (it.streaming ? " open" : "") + "><summary>思考过程</summary><pre>" +
         esc(it.text) + "</pre></details>";
     }
-    if (it.kind === "tool") {
-      return '<div class="tool' + (it.done ? " done" : "") + '"><span class="tool-name">' +
-        (it.done ? "✓" : "⚙") + " " + esc(it.name || "tool") + '</span><span class="tool-args">' +
-        esc(it.text || "") + "</span></div>";
-    }
+    if (it.kind === "tool") return toolRowHtml(it);
+    if (it.kind === "stats") return statsRowHtml(it);
     return '<div class="msg error">' + esc(it.text) + "</div>";
   }
 
@@ -1375,20 +1865,45 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
       chatEmptyKey = "";
     }
 
+    // 连续的多个工具调用合并成一个可展开的折叠组，避免每一步都占满侧栏。
+    const groups = [];
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
-      const key = it.id + ":" + (it.rev == null ? 0 : it.rev);
-      if (i < chatEntries.length && chatEntries[i].key === key) continue;
-      const node = createNode(itemHtml(it));
-      if (i < chatEntries.length) {
-        chatEntries[i].node.replaceWith(node);
-        chatEntries[i] = { key: key, node: node };
+      if (it.kind === "tool") {
+        const list = [it];
+        while (i + 1 < items.length && items[i + 1].kind === "tool") {
+          i += 1;
+          list.push(items[i]);
+        }
+        const first = list[0];
+        const key = "g:" + first.id + "|" + list.map((x) => x.id + ":" + (x.rev == null ? 0 : x.rev)).join(",");
+        groups.push({ type: "tools", id: first.id, key: key, items: list });
       } else {
-        chat.insertBefore(node, chatApprovalsEl);
-        chatEntries.push({ key: key, node: node });
+        const key = it.id + ":" + (it.rev == null ? 0 : it.rev);
+        groups.push({ type: "single", id: it.id, key: key, item: it });
       }
     }
-    while (chatEntries.length > items.length) {
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (i < chatEntries.length && chatEntries[i].key === g.key) continue;
+      let node;
+      if (g.type === "tools") {
+        const open = !!toolGroupOpen[g.id];
+        node = createNode(toolsGroupHtml(g.items, open));
+        const groupId = g.id;
+        node.addEventListener("toggle", () => { toolGroupOpen[groupId] = !!node.open; });
+      } else {
+        node = createNode(itemHtml(g.item));
+      }
+      if (i < chatEntries.length) {
+        chatEntries[i].node.replaceWith(node);
+        chatEntries[i] = { key: g.key, node: node };
+      } else {
+        chat.insertBefore(node, chatApprovalsEl);
+        chatEntries.push({ key: g.key, node: node });
+      }
+    }
+    while (chatEntries.length > groups.length) {
       const last = chatEntries.pop();
       last.node.remove();
     }
@@ -1411,20 +1926,72 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
       $("login-error").textContent = state.loginError || "";
       return;
     }
-    fillSelect($("project-select"), (state.projects || []).map((p) => ({
+    setPicker("project-picker", (state.projects || []).map((p) => ({
       value: p.projectId,
       label: p.name ? p.name + " (" + p.projectId + ")" : p.projectId,
     })), state.selectedProjectId);
-    fillSelect($("agent-select"), (state.agents || []).map((a) => ({
+    setPicker("agent-picker", (state.agents || []).map((a) => ({
       value: a.agentId,
       label: a.name ? a.name + " (" + a.agentId + ")" : a.agentId,
     })), state.selectedAgentId);
     const sessionOptions = [{ value: "", label: (state.sessions || []).length ? "— 选择会话 —" : "（暂无会话）" }]
       .concat((state.sessions || []).map((s) => ({
         value: s.sessionId,
-        label: (s.title || "新对话") + (s.status === "running" ? " ●" : ""),
+        label: (s.title || "新对话") + (s.status === "running" || s.status === "compacting" ? " ●" : ""),
       })));
-    fillSelect($("session-select"), sessionOptions, state.selectedSessionId);
+    setPicker("session-picker", sessionOptions, state.selectedSessionId || "");
+
+    const sessions = state.sessions || [];
+    const selRow = sessions.find((s) => s.sessionId === state.selectedSessionId) || null;
+
+    // 模型选择（会话中途换模型；没有会话时留给新建的会话用）
+    let modelOpts = (state.models || []).map((m) => ({
+      value: modelRefValue(m.provider, m.modelId),
+      label: modelLabel(m),
+      title: m.provider + " / " + m.modelId + (m.displayName ? " · " + m.displayName : ""),
+    }));
+    let curModel = null;
+    if (selRow && selRow.provider && selRow.modelId) curModel = { provider: selRow.provider, modelId: selRow.modelId };
+    else if (state.pendingModel) curModel = state.pendingModel;
+    else if (state.defaultModel) curModel = state.defaultModel;
+    const curModelValue = curModel ? modelRefValue(curModel.provider, curModel.modelId) : "";
+    if (curModel && !modelOpts.some((o) => o.value === curModelValue)) {
+      modelOpts.unshift({
+        value: curModelValue,
+        label: modelLabel(curModel),
+        title: curModel.provider + " / " + curModel.modelId + "（不在当前模型列表）",
+      });
+    }
+    if (!modelOpts.length) modelOpts = [{ value: "", label: "（暂无模型）", disabled: true }];
+    setPicker("model-picker", modelOpts, curModelValue);
+
+    // 思考等级（会话里选过就钉在该会话上；没有会话时记为新建会话的选择）
+    const thinkingOpts = [];
+    let curThinkingValue = "";
+    const defThink = { value: "", label: "默认（跟随智能体）", disabled: false };
+    if (selRow && selRow.thinkingLevel) {
+      curThinkingValue = selRow.thinkingLevel;
+      if (selRow.thinkingLevel === "none") thinkingOpts.push({ value: "none", label: "无" });
+    } else if (selRow) {
+      defThink.disabled = true;
+      thinkingOpts.push(defThink);
+    } else {
+      curThinkingValue = state.pendingThinking || "";
+      if (!curThinkingValue && state.chatDefaults && state.chatDefaults.thinkingLevel) {
+        const d = state.chatDefaults.thinkingLevel;
+        defThink.label = "默认（" + (THINKING_NAMES[d] || d) + "）";
+      }
+      thinkingOpts.push(defThink);
+    }
+    for (const tier of THINKING_TIERS) thinkingOpts.push({ value: tier, label: THINKING_NAMES[tier] || tier });
+    setPicker("thinking-picker", thinkingOpts, curThinkingValue);
+
+    // 权限（审批模式）
+    const approvalOpts = APPROVAL_ORDER.map((m) => ({ value: m, label: APPROVAL_NAMES[m] || m, title: m }));
+    const curApproval = selRow
+      ? (selRow.approvalMode || "allow-all")
+      : (state.pendingApproval || (state.chatDefaults && state.chatDefaults.approvalMode) || "allow-all");
+    setPicker("approval-picker", approvalOpts, curApproval);
     const err = state.error || "";
     $("error-bar").textContent = err;
     $("error-bar").classList.toggle("hidden", !err);
@@ -1493,9 +2060,6 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
   $("logout-btn").addEventListener("click", () => post({ type: "logout" }));
   $("refresh-btn").addEventListener("click", () => post({ type: "refresh" }));
   $("new-session-btn").addEventListener("click", () => post({ type: "newSession" }));
-  $("project-select").addEventListener("change", (e) => post({ type: "selectProject", projectId: e.target.value }));
-  $("agent-select").addEventListener("change", (e) => post({ type: "selectAgent", agentId: e.target.value }));
-  $("session-select").addEventListener("change", (e) => post({ type: "selectSession", sessionId: e.target.value }));
   $("send-btn").addEventListener("click", send);
   $("input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }

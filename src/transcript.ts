@@ -9,7 +9,23 @@
  */
 import type { OmniMessage, ServerEvent } from "./client";
 
-export type ChatItemKind = "user" | "assistant" | "thinking" | "tool" | "error";
+export type ChatItemKind = "user" | "assistant" | "thinking" | "tool" | "stats" | "error";
+
+/** 一轮对话（一次用户发送到任务结束）的用量统计。 */
+export interface TaskStatsSummary {
+  /** 本轮所有请求的 token 总数（sum of request.total）。 */
+  tokens: number;
+  /** 缓存命中的输入 token。 */
+  cacheRead: number;
+  /** 写入缓存的输入 token。 */
+  cacheWrite: number;
+  /** 输出 token。 */
+  output: number;
+  /** 生成速度（输出 token / 主会话请求耗时秒）；没有计时时为 null。 */
+  tps: number | null;
+  /** 本轮最后一次请求的模型名（request_begin.endpoint.model）。 */
+  model?: string;
+}
 
 export interface ChatItem {
   id: string;
@@ -19,6 +35,8 @@ export interface ChatItem {
   toolCallId?: string;
   streaming?: boolean;
   done?: boolean;
+  /** kind === "stats" 时携带的本轮用量。 */
+  stats?: TaskStatsSummary;
   /** 修订号：条目内容/流式状态每变一次加一，侧栏据此只重绘变化的条目。 */
   rev?: number;
 }
@@ -56,6 +74,32 @@ function isInternalUserText(payload: Record<string, any>): boolean {
   );
 }
 
+interface RoundStats {
+  tokens: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+  llmMs: number;
+  hasUsage: boolean;
+  model?: string;
+}
+
+function emptyRoundStats(): RoundStats {
+  return { tokens: 0, cacheRead: 0, cacheWrite: 0, output: 0, llmMs: 0, hasUsage: false };
+}
+
+function messageTsMs(msg: OmniMessage): number | null {
+  if (typeof msg.timestamp === "string") {
+    const ms = Date.parse(msg.timestamp);
+    if (!Number.isNaN(ms)) return ms;
+  }
+  return null;
+}
+
+function num(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
 export class Transcript {
   private items: ChatItem[] = [];
   private counter = 0;
@@ -67,6 +111,9 @@ export class Transcript {
   private running = false;
   private status = "idle";
   private title: string | undefined;
+  private roundStats = emptyRoundStats();
+  private requestBeginMs: number | null = null;
+  private compactionActive = false;
 
   private nextId(prefix: string): string {
     this.counter += 1;
@@ -93,22 +140,99 @@ export class Transcript {
     this.running = false;
     this.status = "idle";
     this.title = undefined;
+    this.roundStats = emptyRoundStats();
+    this.requestBeginMs = null;
+    this.compactionActive = false;
   }
 
   /** 用历史消息重建视图模型（会先清空当前状态）。 */
   applyHistory(messages: OmniMessage[]): void {
     this.reset();
     for (const msg of messages) this.applyHistoryMessage(msg);
+    this.finalizeStats();
+  }
+
+  /**
+   * 把本轮累计的用量落成一条 stats 条目；没有用量就什么都不做。
+   * 每轮只在用户发下一条消息或任务回到 idle 时结算一次。
+   */
+  private finalizeStats(): void {
+    this.requestBeginMs = null;
+    this.compactionActive = false;
+    const r = this.roundStats;
+    this.roundStats = emptyRoundStats();
+    if (!r.hasUsage) return;
+    const tps = r.llmMs > 0 ? r.output / (r.llmMs / 1000) : null;
+    const item: ChatItem = {
+      id: this.nextId("stats"),
+      kind: "stats",
+      text: "",
+      stats: {
+        tokens: r.tokens,
+        cacheRead: r.cacheRead,
+        cacheWrite: r.cacheWrite,
+        output: r.output,
+        tps,
+        ...(r.model ? { model: r.model } : {}),
+      },
+    };
+    this.items.push(item);
+    this.touch(item);
+  }
+
+  private applyUsageEvent(p: Record<string, any>, tsMs: number | null): void {
+    switch (p.type) {
+      case "request_begin": {
+        if (this.compactionActive) return;
+        if (typeof p.endpoint?.model === "string" && p.endpoint.model) {
+          this.roundStats.model = p.endpoint.model;
+        }
+        this.requestBeginMs = tsMs ?? this.requestBeginMs;
+        return;
+      }
+      case "request_end": {
+        if (this.compactionActive) return;
+        if (this.requestBeginMs !== null && tsMs !== null) {
+          this.roundStats.llmMs += Math.max(0, tsMs - this.requestBeginMs);
+        }
+        this.requestBeginMs = null;
+        return;
+      }
+      case "token_usage": {
+        if (this.compactionActive) return;
+        const req = (p.request ?? {}) as Record<string, unknown>;
+        this.roundStats.tokens += num(req.total);
+        this.roundStats.cacheRead += num(req.cache_read);
+        this.roundStats.cacheWrite += num(req.cache_write);
+        this.roundStats.output += num(req.output);
+        this.roundStats.hasUsage = true;
+        return;
+      }
+      case "compaction_begin": {
+        this.compactionActive = true;
+        this.requestBeginMs = null;
+        return;
+      }
+      case "compaction_end": {
+        this.compactionActive = false;
+        this.requestBeginMs = null;
+        return;
+      }
+      default:
+        return;
+    }
   }
 
   private applyHistoryMessage(msg: OmniMessage): void {
     if (msg.origin && msg.origin.length > 0) return;
     const p = msg.payload ?? {};
+    if (msg.type === "event_msg") this.applyUsageEvent(p, messageTsMs(msg));
     switch (p.type) {
       case "text": {
         if (typeof p.text !== "string" || p.text.trim() === "") return;
         if (p.role === "user") {
           if (isInternalUserText(p)) return;
+          this.finalizeStats();
           this.items.push({ id: this.nextId("user"), kind: "user", text: p.text });
         } else if (p.role === "assistant") {
           this.items.push({ id: this.nextId("assist"), kind: "assistant", text: p.text });
@@ -144,6 +268,7 @@ export class Transcript {
       case "image_url":
       case "video_url": {
         if (p.role === "user") {
+          this.finalizeStats();
           this.items.push({
             id: this.nextId("user"),
             kind: "user",
@@ -194,6 +319,7 @@ export class Transcript {
       // 同一文本的本地回显不重复添加。
       const last = this.items[this.items.length - 1];
       if (last && last.kind === "user" && last.text === p.text) return;
+      this.finalizeStats();
       this.items.push({ id: this.nextId("user"), kind: "user", text: p.text });
       return;
     }
@@ -349,6 +475,7 @@ export class Transcript {
             if (item) {
               item.done = true;
               item.streaming = false;
+              this.touch(item);
             }
           }
           return;
@@ -360,6 +487,16 @@ export class Transcript {
     if (msg.type === "event_msg") {
       if (p.type === "approval_decision" && typeof p.tool_call_id === "string") {
         this.pending.delete(p.tool_call_id);
+      }
+      const usageTypes = {
+        request_begin: 1,
+        request_end: 1,
+        token_usage: 1,
+        compaction_begin: 1,
+        compaction_end: 1,
+      } as Record<string, number>;
+      if (usageTypes[String(p.type)]) {
+        this.applyUsageEvent(p, messageTsMs(msg) ?? Date.now());
       }
       return;
     }
@@ -384,7 +521,10 @@ export class Transcript {
         const state = typeof ev.state === "string" ? ev.state : "idle";
         this.status = state;
         this.running = state === "running" || state === "compacting";
-        if (state === "idle") this.pending.clear();
+        if (state === "idle") {
+          this.pending.clear();
+          this.finalizeStats();
+        }
         return "ok";
       }
       case "session_title": {
