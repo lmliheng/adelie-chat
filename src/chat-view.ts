@@ -1460,9 +1460,9 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
 #composer { flex: 0 0 auto; background: var(--bg); border-top: 1px solid var(--hairline); padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 7px; }
 .composer-tools { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; align-items: stretch; }
 .composer-tools .picker { min-width: 84px; }
-.composer-tools .model-picker { flex: 2 1 120px; }
-.composer-tools .thinking-picker { flex: 1 1 84px; }
-.composer-tools .approval-picker { flex: 1.15 1 84px; }
+.composer-tools .model-picker { flex: 1.6 1 110px; }
+.composer-tools .thinking-picker { flex: 1 1 80px; }
+.composer-tools .approval-picker { flex: 1.3 1 96px; }
 .composer-tools .picker-btn { min-height: 24px; padding: 3px 5px 3px 7px; font-size: 11px; border-radius: 6px; }
 .composer-tools .picker-caret { width: 11px; height: 11px; }
 .composer-tools .picker-menu { min-width: 170px; }
@@ -1489,7 +1489,6 @@ code { font-family: var(--vscode-editor-font-family, monospace); font-size: .95e
   <div class="topbar">
     <div class="brand">
       <span id="conn-dot" class="conn-dot" title="已连接" aria-hidden="true"></span>
-      <span class="brand-name">Adelie</span>
       <span class="version-chip">v${version}</span>
     </div>
     <div class="top-actions">
